@@ -9,14 +9,18 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (Some(file), Some(want)) = (args.first(), args.get(1)) else { return eprintln!("usage: <file.ptx> <track text>") };
     let dir = std::path::PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join("SoundCraft");
+    // `SC_PROBE_EXE=<soundcraft.exe>`: plugin settings checks in child processes, as the app does (cached in the app's plugin-defaults.json).
+    if let Some(exe) = std::env::var_os("SC_PROBE_EXE") {
+        soundcraft_engine::ptx_settings::set_probe_exe(exe.into());
+        soundcraft_engine::ptx_settings::set_probe_cache(dir.join("plugin-defaults.json"));
+    }
     if let Some(c) = PluginCache::load(&dir.join(CACHE_FILE)) {
         c.apply_to_hosts();
     }
-    // `SC_PARITY=1`: Soundtoys plugins that aren't installed import as their parity plugins.
-    ptx::set_soundtoys_as_parity(std::env::var("SC_PARITY").is_ok());
     let mut e = Engine::new(Default::default());
     let missing = ptx::open_ptx(&mut e, file).expect("import");
     println!("missing files: {}", missing.len());
+    for m in e.messages.iter().filter(|m| m.contains("Pro Tools")) { println!("{m} rate {}", e.session().sample_rate.hz()); }
     let s = e.session();
     // `--mix`: each track's pan and inserts, then the plugins that were missing.
     if want == "--mix" {
@@ -25,7 +29,51 @@ fn main() {
             println!("{:<28} pan {:?} inserts {ins:?}", t.name, t.mixer.pan);
         }
         for m in &e.missing_plugins {
-            println!("missing plugin {} x{}", m.name, m.targets.len());
+            let on: Vec<String> = m.targets.iter().filter_map(|(id, slot)| s.tracks.iter().find(|t| t.id == *id).map(|t| format!("{}@{slot:?}", t.name))).collect();
+            println!("missing plugin {} x{} {on:?}", m.name, m.targets.len());
+        }
+        return;
+    }
+    // `--auto`: each track's automation lanes, then the automation kept for missing plugins.
+    if want == "--auto" {
+        // `SC_SUB=<installed plugin name>`: puts it in place of every missing plugin that has automation.
+        if let Ok(sub) = std::env::var("SC_SUB") {
+            let id = ptx::installed_plugins().into_iter().find(|(_, n)| *n == sub).expect("no such plugin").0;
+            let info = soundcraft_engine::cmd::plugin_info(&id).expect("info");
+            println!("{sub} params: {:?}", info.params.iter().map(|p| (p.id, p.name, p.min, p.max)).collect::<Vec<_>>());
+            for m in e.missing_plugins.clone() {
+                for (track, slot, lanes) in &m.lanes {
+                    ptx::insert_plugin_with_lanes(&mut e, *track, *slot, &id, lanes);
+                }
+            }
+        }
+        let p = ptx::parse(&ptx::decode(&std::fs::read(file).unwrap()));
+        for (i, n) in p.active.iter().enumerate().filter(|(_, n)| n.contains("dup6.04") || n.contains("lil bruh")) {
+            println!("route {n} kind {:?} {:?}", p.kinds.get(i), p.routes.get(i));
+        }
+        let s = e.session();
+        for t in &s.tracks {
+            for (i, ins) in t.mixer.inserts.iter().enumerate() {
+                if let Some(ins) = ins.as_ref().filter(|x| x.plugin.contains("4149526D")) {
+                    println!("air {} slot {i} {} {:?}", t.name, ins.plugin, ins.params);
+                }
+            }
+        }
+        for t in s.tracks.iter().filter(|t| t.name.contains("dup2.01")) {
+            println!("track {} kind {:?} input {:?} output {:?}", t.name, t.kind, t.mixer.input, t.mixer.output);
+        }
+        for t in &s.tracks {
+            for l in &t.automation {
+                let pts: Vec<String> = l.points.iter().map(|p| format!("{}:{:.3}", p.at, p.value)).collect();
+                println!("{:<28} {} {}", t.name, l.param.id(), pts.join(" "));
+            }
+        }
+        for m in &e.missing_plugins {
+            for (_, slot, lanes) in &m.lanes {
+                for l in lanes {
+                    println!("missing {} @{slot:?} {} {:?}", m.name, l.name, l.points);
+                }
+            }
         }
         return;
     }

@@ -40,7 +40,7 @@ pub fn window(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let (mut apply, mut skip) = (false, false);
     egui::Window::new("Missing Plugins").collapsible(false).default_size(vec2(560.0, 380.0)).show(ctx, |ui| {
-        ui.label("This session uses plugins that aren't installed. Search for a substitute for each, or leave it as None.");
+        ui.label("This session uses plugins that aren't installed. Search for a substitute for each, or leave it as None (it stays a faded placeholder that passes audio unchanged).");
         ui.add_space(6.0);
         egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
             for (k, m) in app.engine.missing_plugins.iter().enumerate() {
@@ -79,7 +79,7 @@ pub fn window(app: &mut SoundApp, ctx: &egui::Context) {
         }
         ui.horizontal(|ui| {
             apply = ui.button("Apply").clicked();
-            skip = ui.button("Skip").on_hover_text("Leave these inserts empty").clicked();
+            skip = ui.button("Skip").on_hover_text("Keep them as faded placeholders that pass audio unchanged").clicked();
         });
     });
     if apply {
@@ -88,7 +88,8 @@ pub fn window(app: &mut SoundApp, ctx: &egui::Context) {
         for (m, pick) in missing.iter().zip(picks) {
             let Some(id) = pick else { continue };
             for &(track, slot) in &m.targets {
-                soundcraft_engine::ptx::insert_plugin(&mut app.engine, track, slot, &id);
+                let lanes = m.lanes.iter().find(|(t, s, _)| *t == track && *s == slot).map_or(&[][..], |(_, _, l)| l.as_slice());
+                soundcraft_engine::ptx::insert_plugin_with_lanes(&mut app.engine, track, slot, &id, lanes);
             }
         }
     } else if skip {

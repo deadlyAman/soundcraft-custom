@@ -49,6 +49,15 @@ const TRACK_INSERTS: u16 = 0x2627;
 const INSERT: u16 = 0x2615;
 /// A plugin's settings chunk inside an insert: u32 version, u32 length, then the bytes.
 const CHUNK: u16 = 0x1038;
+/// An insert slot: the [`INSERT`], then its [`PLUGIN_AUTOMATION`].
+const INSERT_SLOT: u16 = 0x2616;
+/// An insert's automation: one [`AUTOMATION_LANE`] per automated parameter.
+const PLUGIN_AUTOMATION: u16 = 0x2614;
+/// One parameter's automation: its [`BREAKPOINTS`], then the parameter's name.
+const AUTOMATION_LANE: u16 = 0x260f;
+/// Breakpoints: payload u32 count @+10, u16 value width @+14 (4 for plugins), then from +22
+/// per point a u32 sample position and an i32 value (-2^30..2^30 = 0..1 of the control).
+const BREAKPOINTS: u16 = 0x260b;
 /// The length of the header Pro Tools puts before a plugin's own settings data.
 const AAX_HEADER: usize = 56;
 /// The session's bus list: one [`PATH`] per bus or output bus (and per mono half of a stereo one).
@@ -56,6 +65,8 @@ const BUS_LIST: u16 = 0x2603;
 /// A path: u8, u8 (1 for a whole path, 0 for one of its channels), name, u32 channel count, a u16
 /// per channel; a whole path then has `ff ff 01` and a byte that is 1 when it feeds hardware.
 const PATH: u16 = 0x2602;
+/// A mixer path's automation lane: level, then (in sessions seen) mute and the two panners.
+const MIXER_LANE: u16 = 0x260a;
 /// A track: its name, inserts, mixer paths, then its input.
 const TRACK: u16 = 0x261b;
 /// One of a track's mixer paths: the first is its output, the others its sends.
@@ -83,6 +94,12 @@ const TRANSPORT: u16 = 0x2023;
 /// Click and count-off settings; the manual tempo is the f64 at byte 21 of the payload (with
 /// u16 BPM x 100 just before it). The only place Pro Tools 10 writes it.
 const CLICK: u16 = 0x2055;
+/// A track's display settings, one per track (Pro Tools 2018 on): u16 track index (in track
+/// order) at byte 9, u16 colour at byte 13, an index into Pro Tools' colour palette;
+/// [`DEFAULT_COLOR`] is a track never coloured.
+const TRACK_DISPLAY: u16 = 0x2589;
+/// The palette index of a track Pro Tools never coloured (1492 of 1700 tracks in 18 sessions).
+const DEFAULT_COLOR: u16 = 97;
 /// Pro Tools ticks per quarter note.
 const PT_TICKS_PER_QUARTER: u64 = 960_000;
 /// The Pro Tools tick of bar 1.
@@ -97,13 +114,26 @@ pub struct PtxInsert {
     pub plugin: String,
     /// The plugin's saved settings as Pro Tools stored them (its chunk), when there is one.
     pub state: Option<Vec<u8>>,
+    /// The insert's automated parameters.
+    pub automation: Vec<PtxLane>,
+}
+
+/// One automated plugin parameter: its name and breakpoints (sample position, 0..1 of the
+/// control's travel).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PtxLane {
+    pub name: String,
+    pub points: Vec<(u64, f32)>,
 }
 
 /// A plugin the imported session uses that isn't installed here, and the slots it was on.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct MissingPlugin {
     pub name: String,
     pub targets: Vec<(TrackId, Option<usize>)>,
+    /// Automation per target (positions already on the imported timeline), applied to whatever
+    /// plugin the user puts there, matched by parameter name.
+    pub lanes: Vec<(TrackId, Option<usize>, Vec<PtxLane>)>,
 }
 
 /// Reads each track's playlist and type (2 aux, 5 master, else audio) from one place in the
@@ -403,6 +433,10 @@ pub struct PtxRoute {
     pub pan: Option<(i32, i32)>,
     /// Each send's destination and level (dB), in send order.
     pub sends: Vec<(String, f32)>,
+    /// The fader's automation (sample position, dB), when it moves.
+    pub fader_auto: Vec<(u64, f32)>,
+    /// Each send's level automation, in send order (empty when it doesn't move).
+    pub send_auto: Vec<Vec<(u64, f32)>>,
 }
 
 #[derive(Debug, Default)]
@@ -427,6 +461,8 @@ pub struct Ptx {
     pub profile: Profile,
     /// The session's tempo.
     pub tempo: PtxTempo,
+    /// Each track's palette colour (by track order, as `active`), `None` when never coloured.
+    pub colors: Vec<Option<u16>>,
 }
 
 /// Undoes the session's XOR. Block 1's padding is mostly zeros, so its most common byte is the step.
@@ -540,13 +576,15 @@ fn track_route(b: &[u8], track: usize, end: usize) -> PtxRoute {
         let dest = inner.iter().find(|c| c.2 == DESTINATION).and_then(|c| name_at(b, c.0 + 9 + 36)).map(|(n, _)| n).filter(|n| !n.is_empty())?;
         let tenths = inner.iter().find(|c| c.2 == LEVEL).and_then(|c| b.get(c.0 + 10..c.0 + 14)?.try_into().ok()).map_or(0, i32::from_le_bytes);
         let pan = inner.iter().find(|c| c.2 == LEVEL).and_then(|c| mixer_pan(b.get(c.0 + 9..c.1)?));
-        Some((dest, tenths as f32 / 10.0, pan))
+        // The path's first lane is its level.
+        let auto = inner.iter().find(|c| c.2 == MIXER_LANE).map(|c| level_lane(b, c.0)).unwrap_or_default();
+        Some((dest, tenths as f32 / 10.0, pan, auto))
     });
-    let (output, fader_db, pan) = match paths.next().flatten() {
-        Some((n, db, pan)) => (Some(n), Some(db), pan),
-        None => (None, None, None),
+    let (output, fader_db, pan, fader_auto) = match paths.next().flatten() {
+        Some((n, db, pan, auto)) => (Some(n), Some(db), pan, auto),
+        None => (None, None, None, Vec::new()),
     };
-    let sends = paths.flatten().map(|(n, db, _)| (n, db)).collect();
+    let (sends, send_auto): (Vec<(String, f32)>, Vec<Vec<(u64, f32)>>) = paths.flatten().map(|(n, db, _, auto)| ((n, db), auto)).unzip();
     // The input follows the last mixer path; some tracks have two more bytes before it.
     let last = kids.iter().filter(|c| c.2 == MIXER_PATH).map(|c| c.1).max().unwrap_or(track + 9);
     let input = [last, last + 2].into_iter().find_map(|q| {
@@ -556,7 +594,23 @@ fn track_route(b: &[u8], track: usize, end: usize) -> PtxRoute {
         let n = usize::try_from(uint(b, q + 2, 2)?).ok().filter(|&n| n <= 64)?;
         name_at(b, q + 4 + 4 * n + 9).filter(|(_, e)| *e <= end).map(|(name, _)| name)
     });
-    PtxRoute { input: input.filter(|n| !n.is_empty()), output, fader_db, pan, sends }
+    PtxRoute { input: input.filter(|n| !n.is_empty()), output, fader_db, pan, sends, fader_auto, send_auto }
+}
+
+/// A mixer level lane (a [`MIXER_LANE`] at `at`): like [`BREAKPOINTS`] but 2-byte values, tenths
+/// of a dB, so 6 bytes a point. Empty when it holds one value only (nothing moves).
+fn level_lane(b: &[u8], at: usize) -> Vec<(u64, f32)> {
+    let p = at + 9;
+    let (Some(count), Some(2)) = (uint(b, p + 10, 4).and_then(|n| usize::try_from(n).ok()), uint(b, p + 14, 2)) else { return Vec::new() };
+    let points: Vec<(u64, f32)> = (0..count)
+        .map_while(|i| {
+            let o = p + 22 + i * 6;
+            let v = i16::from_le_bytes(b.get(o + 4..o + 6)?.try_into().ok()?);
+            Some((uint(b, o, 4)?, (f32::from(v) / 10.0).clamp(-144.0, 12.0)))
+        })
+        .collect();
+    let moves = points.windows(2).any(|w| w[0].1 != w[1].1);
+    if points.len() == count && moves { points } else { Vec::new() }
 }
 
 /// Each track's routing, in track order (the tracks that carry an insert container, as
@@ -600,6 +654,42 @@ fn file_list(b: &[u8]) -> Vec<String> {
     out
 }
 
+/// Each track's palette colour, by track order ([`TRACK_DISPLAY`]); `None` for a track left on
+/// the default colour, and for every track in sessions that don't write the block.
+fn track_colors(b: &[u8], count: usize) -> Vec<Option<u16>> {
+    let mut out = vec![None; count];
+    for at in blocks(b, TRACK_DISPLAY) {
+        let (Some(i), Some(c)) = (uint(b, at + 9, 2), uint(b, at + 13, 2)) else { continue };
+        if let Some(slot) = usize::try_from(i).ok().and_then(|i| out.get_mut(i))
+            && c != u64::from(DEFAULT_COLOR)
+        {
+            *slot = u16::try_from(c).ok();
+        }
+    }
+    out
+}
+
+/// An RGB colour for Pro Tools palette index `i`. The palette's exact colours are not known: this
+/// reads it as rows of 24 hues (round the colour wheel) getting darker row by row, so tracks that
+/// share a colour in Pro Tools share one here and neighbouring indices look alike.
+fn palette_color(i: u16) -> [u8; 3] {
+    let hue = f32::from(i % 24) * 15.0;
+    let row = f32::from((i / 24).min(8));
+    let (sat, val) = (0.55 + row * 0.04, 0.92 - row * 0.06);
+    let c = val * sat;
+    let x = c * (1.0 - ((hue / 60.0) % 2.0 - 1.0).abs());
+    let (r, g, b) = match (hue / 60.0) as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = val - c;
+    [r, g, b].map(|v| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8)
+}
+
 /// Reads the clips and their placements from a decoded session.
 pub fn parse(b: &[u8]) -> Ptx {
     let clips: Vec<PtxClip> = blocks(b, CLIP_DEF).into_iter().filter_map(|d| clip_def(b, d)).collect();
@@ -618,10 +708,14 @@ pub fn parse(b: &[u8]) -> Ptx {
             let position = uint(b, p + 16, 8)?;
             let playlist = names.iter().rev().find(|(q, end, _)| *q < p && p < *end).map(|(_, _, n)| n.clone())?;
             // The flags byte after the position: bit 1 is set on clips that play, clear on muted ones.
-            // A clip muted with Mute Clip can keep that bit: in the 37-byte placement (modern sessions)
-            // its first payload byte is 1, or the byte after the block is 1.
-            let modern = b.get(p + 3..p + 7) == Some(&[0x25, 0, 0, 0][..]);
-            let muted = b.get(p + 24).is_some_and(|f| f & 0x02 == 0) || modern && (b.get(p + 9).is_some_and(|&v| v & 1 != 0) || b.get(p + 44) == Some(&1));
+            // A clip muted with Mute Clip can keep that bit: the byte after the placement block is 1
+            // (37-byte modern and 34-byte classic placements alike; in the classic ones it agrees with
+            // the flag bit in ~90 % of 1739 sampled, the rest are muted clips under the beat, In A
+            // Mix), or in the modern one its first payload byte is 1.
+            let len = uint(b, p + 3, 4).and_then(|n| usize::try_from(n).ok());
+            let modern = len == Some(0x25);
+            let after = len.filter(|&n| n == 0x25 || n == 0x22).and_then(|n| b.get(p + 7 + n));
+            let muted = b.get(p + 24).is_some_and(|f| f & 0x02 == 0) || after == Some(&1) || modern && b.get(p + 9).is_some_and(|&v| v & 1 != 0);
             Some(PtxPlacement { playlist, clip, position, muted })
         })
         .collect();
@@ -640,7 +734,8 @@ pub fn parse(b: &[u8]) -> Ptx {
     let inserts = (profile.insert_source())(b, &active);
     let routes = (profile.route_source())(b);
     let tempo = (profile.tempo_source())(b);
-    Ptx { clips, files: file_list(b), placements, active, kinds, inserts, paths: bus_paths(b), routes, version, profile, tempo }
+    let colors = track_colors(b, active.len());
+    Ptx { clips, files: file_list(b), placements, active, kinds, inserts, paths: bus_paths(b), routes, version, profile, tempo, colors }
 }
 
 /// The plugins on tracks' inserts: each insert's chunk names its plugin by the plugin list's ids
@@ -658,6 +753,7 @@ fn chunk_inserts(b: &[u8], active: &[String]) -> Vec<PtxInsert> {
     let owners: Vec<(usize, usize)> =
         blocks(b, TRACK_INSERTS).into_iter().filter_map(|i| Some((i, i.checked_add(7)?.checked_add(usize::try_from(uint(b, i + 3, 4)?).ok()?)?))).collect();
     let chunks = blocks(b, CHUNK);
+    let slots: Vec<(usize, usize)> = blocks(b, INSERT_SLOT).into_iter().filter_map(|i| Some((i, block_end(b, i)?))).collect();
     blocks(b, INSERT)
         .into_iter()
         .filter_map(|s| {
@@ -685,8 +781,44 @@ fn chunk_inserts(b: &[u8], active: &[String]) -> Vec<PtxInsert> {
                 Some(n) => n,
                 None => plugins.get(usize::try_from(uint(b, s + 18, 2)?).ok()?)?.0.clone(),
             };
-            Some(PtxInsert { playlist: active.get(track)?.clone(), slot, plugin, state })
+            // The insert's automation sits next to it, in the same insert slot.
+            let automation = slots
+                .iter()
+                .filter(|&&(a, z)| a < s && end <= z)
+                .min_by_key(|&&(a, z)| z - a)
+                .map(|&(a, z)| children(b, a + 9, z).into_iter().filter(|c| c.2 == PLUGIN_AUTOMATION).flat_map(|c| plugin_lanes(b, c.0, c.1)).collect())
+                .unwrap_or_default();
+            Some(PtxInsert { playlist: active.get(track)?.clone(), slot, plugin, state, automation })
         })
+        .collect()
+}
+
+/// The automated parameters in a [`PLUGIN_AUTOMATION`] block (`at..end`).
+fn plugin_lanes(b: &[u8], at: usize, end: usize) -> Vec<PtxLane> {
+    children(b, at + 9, end)
+        .into_iter()
+        .filter(|c| c.2 == AUTOMATION_LANE)
+        .filter_map(|(la, lz, _)| {
+            let (pa, pz, _) = children(b, la + 9, lz).into_iter().find(|c| c.2 == BREAKPOINTS)?;
+            let (name, _) = name_at(b, pz)?;
+            let p = pa + 9;
+            let count = usize::try_from(uint(b, p + 10, 4)?).ok()?;
+            if uint(b, p + 14, 2)? != 4 || p + 22 + count * 8 > pz {
+                return None;
+            }
+            let points = (0..count)
+                .filter_map(|i| {
+                    let o = p + 22 + i * 8;
+                    let at = uint(b, o, 4)?;
+                    let v = i32::from_le_bytes(b.get(o + 4..o + 8)?.try_into().ok()?);
+                    Some((at, ((f64::from(v) + f64::from(1u32 << 30)) / f64::from(1u32 << 31)).clamp(0.0, 1.0) as f32))
+                })
+                .collect();
+            Some(PtxLane { name, points })
+        })
+        // A one-point lane is a parameter merely enabled for automation: its value can disagree with
+        // the plugin's saved settings (Waves H-Delay Mix), which already hold the static value.
+        .filter(|l| !l.name.is_empty() && l.points.len() > 1)
         .collect()
 }
 
@@ -755,14 +887,103 @@ fn match_name(want: &str, installed: &[(String, String)], stereo: bool) -> Optio
     matches.iter().find(|(_, n)| squash(n).ends_with(fits)).or(matches.first()).map(|(id, _)| id.clone())
 }
 
-/// Installed VST3 and CLAP plugins as (id, name), from the hosts' saved scans.
+/// Installed VST3, CLAP and VST2 plugins as (id, name), from the hosts' saved scans.
 pub fn installed_plugins() -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = soundcraft_vst3_host::cached().unwrap_or_default().into_iter().map(|d| (d.id, d.name)).collect();
     v.extend(soundcraft_clap_host::cached().unwrap_or_default().into_iter().map(|d| (d.id, d.name)));
+    v.extend(soundcraft_vst2_host::cached().unwrap_or_default().into_iter().map(|d| (d.id, d.name)));
     v
 }
 
 /// Inserts plugin `id` on `track`, in `slot` when given (else the first free one).
+/// [`insert_plugin`], then the session's automation for that insert (matched to the plugin's
+/// parameters by name).
+pub fn insert_plugin_with_lanes(e: &mut Engine, track: TrackId, slot: Option<usize>, id: &str, lanes: &[PtxLane]) {
+    insert_plugin(e, track, slot, id);
+    if lanes.is_empty() {
+        return;
+    }
+    let Some(t) = e.session().track(track) else { return };
+    let at = slot.filter(|&i| t.mixer.inserts.get(i).and_then(Option::as_ref).is_some_and(|x| x.plugin == id));
+    let Some(i) = at.or_else(|| t.mixer.inserts.iter().rposition(|x| x.as_ref().is_some_and(|x| x.plugin == id))) else { return };
+    if let Some(t) = e.session_mut().track_mut(track) {
+        add_lanes(t, i, lanes);
+    }
+}
+
+/// An AIR plugin's settings from Pro Tools' parameter list, as the installed AIR plugin's stored
+/// parameter values. The list has no names, but its values (0..1 of each control) come in the
+/// order the current AIR VST3s list their parameters (AIR Chorus' and Spring Reverb's
+/// defaults match), so they map one to one when the counts agree (the plugin's `Program`
+/// parameter aside). A redesigned plugin (Flanger, Phaser) has another count: none.
+fn air_params(name: &str, id: &str, data: &[u8]) -> std::collections::BTreeMap<String, f32> {
+    let mut out = std::collections::BTreeMap::new();
+    if !name.starts_with("AIR ") || !data.starts_with(&[1, 1, 1, 1]) {
+        return out;
+    }
+    let values: Vec<f64> = crate::ptx_settings::aax_named(data).into_iter().map(|(_, v)| v).collect();
+    let Some(info) = crate::cmd::plugin_info(id) else { return out };
+    let params: Vec<&soundcraft_dsp::ParamInfo> = info.params.iter().filter(|p| p.name != "Program").collect();
+    if values.is_empty() || values.len() != params.len() || values.iter().any(|v| !(0.0..=1.0).contains(v)) {
+        return out;
+    }
+    for (p, v) in params.into_iter().zip(values) {
+        out.insert(p.id.to_string(), p.from_normalized(v as f32));
+    }
+    out
+}
+
+/// Lanes moved by the whole hours the import took off every clip ([`timeline_shift`]).
+fn shifted(lanes: &[PtxLane], shift: u64) -> Vec<PtxLane> {
+    lanes.iter().map(|l| PtxLane { name: l.name.clone(), points: l.points.iter().map(|&(at, v)| (at.saturating_sub(shift), v)).collect() }).collect()
+}
+
+/// The parameter a Pro Tools automation lane name stands for: the same name ignoring case and
+/// punctuation, else one that starts with it or it starts with.
+fn lane_param<'a>(info: &'a soundcraft_dsp::PluginInfo, name: &str) -> Option<&'a soundcraft_dsp::ParamInfo> {
+    let want = squash(name);
+    if want.is_empty() {
+        return None;
+    }
+    info.params.iter().find(|p| squash(p.name) == want).or_else(|| {
+        info.params.iter().find(|p| {
+            let n = squash(p.name);
+            !n.is_empty() && (n.starts_with(&want) || want.starts_with(&n))
+        })
+    })
+}
+
+/// Puts the session's automation for the insert in slot `i` on the track: each lane whose
+/// parameter the plugin has, its values mapped from control travel to the parameter's range.
+/// The parameter also gets a stored value (the first point's), since only stored parameters
+/// follow automation.
+fn add_lanes(t: &mut soundcraft_model::Track, i: usize, lanes: &[PtxLane]) {
+    if lanes.is_empty() {
+        return;
+    }
+    let (Ok(slot), Some(Some(ins))) = (u8::try_from(i), t.mixer.inserts.get(i)) else { return };
+    let plugin = ins.plugin.clone();
+    let Some(info) = crate::cmd::plugin_info(&plugin) else {
+        log::warn!("{plugin}: no parameter list, its automation is left out");
+        return;
+    };
+    for l in lanes {
+        let Some(p) = lane_param(info, &l.name) else {
+            log::warn!("{plugin}: no parameter for automation lane {:?}", l.name);
+            continue;
+        };
+        let values: Vec<(Samples, f32)> = l.points.iter().map(|&(at, v)| (Samples::try_from(at).unwrap_or(Samples::MAX), p.from_normalized(v))).collect();
+        if let (Some(&(_, first)), Some(Some(ins))) = (values.first(), t.mixer.inserts.get_mut(i)) {
+            ins.params.entry(p.id.to_string()).or_insert(first);
+        }
+        let lane = t.lane_mut(&soundcraft_model::AutoParam::Plugin { slot, param: p.id.to_string() });
+        lane.points.clear();
+        for (at, v) in values {
+            lane.set_point(at, v);
+        }
+    }
+}
+
 pub fn insert_plugin(e: &mut Engine, track: TrackId, slot: Option<usize>, id: &str) {
     let mut p = serde_json::json!({"track": track, "plugin": id});
     if let (Some(slot), Some(m)) = (slot, p.as_object_mut()) {
@@ -787,64 +1008,6 @@ pub fn xpitch_installed() -> bool {
     installed_match("Xpitch", &installed_plugins(), true).is_some()
 }
 
-/// Soundtoys plugins and the installed Bent Signal plugin that stands in for each.
-const SOUNDTOYS_PARITY: &[(&str, &str)] = &[("MicroShift", "Shifter"), ("Little MicroShift", "Shifter"), ("Decapitator", "Grit")];
-
-/// Whether Soundtoys plugins that are not installed import as their parity plugins (the user's
-/// choice when a session with them is opened).
-static SOUNDTOYS_AS_PARITY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Imports Soundtoys plugins that are not installed as their parity plugins.
-pub fn set_soundtoys_as_parity(on: bool) {
-    SOUNDTOYS_AS_PARITY.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// The parity plugin's name for a Soundtoys plugin (`None` for other plugins).
-fn soundtoys_parity(name: &str) -> Option<&'static str> {
-    SOUNDTOYS_PARITY.iter().find(|(from, _)| *from == name).map(|(_, to)| *to)
-}
-
-/// Soundtoys plugins in the session at `path` that aren't installed but whose parity plugin is,
-/// as (plugin, parity plugin), sorted, once each.
-pub fn soundtoys_parity_plugins(path: &str) -> Vec<(String, String)> {
-    let Ok(raw) = crate::io::read_file(path) else { return Vec::new() };
-    let installed = installed_plugins();
-    let mut found: Vec<(String, String)> = parse(&decode(&raw))
-        .inserts
-        .iter()
-        .filter_map(|i| {
-            let to = soundtoys_parity(&i.plugin)?;
-            (installed_match(&i.plugin, &installed, true).is_none() && installed_match(to, &installed, true).is_some()).then(|| (i.plugin.clone(), to.to_string()))
-        })
-        .collect();
-    found.sort();
-    found.dedup();
-    found
-}
-
-/// Whether Pro Tools stock plugins (not the two EQs, which match) import as SoundCraft built-ins
-/// (the user's choice when a session with them is opened).
-static STOCK_AS_BUILTIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-/// Imports the stock plugins besides EQ3 as built-ins (`true`) or leaves them out as missing.
-pub fn set_stock_as_builtin(on: bool) {
-    STOCK_AS_BUILTIN.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// A stock plugin whose built-in stand-in sounds different (all of them but the EQ3s).
-fn inexact_stock(name: &str) -> bool {
-    crate::ptx_stock::is_stock(name) && !name.starts_with("EQ3 ")
-}
-
-/// Names of the stock plugins in the session at `path` whose built-in stand-in sounds different,
-/// sorted, once each.
-pub fn inexact_stock_plugins(path: &str) -> Vec<String> {
-    let Ok(raw) = crate::io::read_file(path) else { return Vec::new() };
-    let mut names: Vec<String> = parse(&decode(&raw)).inserts.iter().filter(|i| inexact_stock(&i.plugin)).map(|i| i.plugin.clone()).collect();
-    names.sort();
-    names.dedup();
-    names
-}
 
 /// Whether the Pro Tools session at `path` has an Auto-Tune Live insert.
 pub fn uses_autotune_live(path: &str) -> bool {
@@ -922,8 +1085,15 @@ fn xpitch_state(template: &[u8], key: Option<u8>, scale: Option<u8>, transition:
 /// Puts each insert's plugin on its imported track(s), slotted ones first, with the settings
 /// Pro Tools saved (a plugin that can't read them starts from its defaults), and returns the
 /// plugins with no installed match.
-fn place_plugins(s: &mut Session, inserts: &[PtxInsert], tracks: &HashMap<String, (TrackId, String)>) -> Vec<MissingPlugin> {
+fn place_plugins(s: &mut Session, inserts: &[PtxInsert], tracks: &HashMap<String, (TrackId, String)>, shift: u64) -> Vec<MissingPlugin> {
     let installed = installed_plugins();
+    // Every matched plugin's default state, made side by side up front (a child process each).
+    let wanted: Vec<String> = inserts
+        .iter()
+        .filter(|i| i.state.is_some())
+        .filter_map(|i| installed_match(if crate::ptx_settings::is_autotune_variant(&i.plugin) { "Auto-Tune Pro" } else { &i.plugin }, &installed, true))
+        .collect();
+    crate::ptx_settings::prefetch_fresh(&wanted);
     let mut templates: HashMap<String, Option<Vec<u8>>> = HashMap::new();
     let mut ordered: Vec<&PtxInsert> = inserts.iter().collect();
     ordered.sort_by_key(|i| i.slot.is_none());
@@ -934,6 +1104,7 @@ fn place_plugins(s: &mut Session, inserts: &[PtxInsert], tracks: &HashMap<String
             continue;
         }
         let stereo = targets.first().and_then(|(t, _)| s.track(*t)).is_some_and(|t| t.format.channels() >= 2);
+        let lanes = shifted(&ins.automation, shift);
         // Auto-Tune Live becomes Xpitch when the user chose that, with the settings that can be read.
         if ins.plugin == "Auto-Tune Live"
             && LIVE_AS_XPITCH.load(std::sync::atomic::Ordering::Relaxed)
@@ -958,12 +1129,13 @@ fn place_plugins(s: &mut Session, inserts: &[PtxInsert], tracks: &HashMap<String
                 let Some(t) = s.track_mut(track) else { continue };
                 let slots = &mut t.mixer.inserts;
                 let free = slot.filter(|&i| slots.get(i).is_some_and(Option::is_none)).or_else(|| slots.iter().position(Option::is_none));
-                if let Some(cell) = free.and_then(|i| slots.get_mut(i)) {
+                if let Some(i) = free && let Some(cell) = slots.get_mut(i) {
                     let mut insert = soundcraft_model::Insert::new(id.clone());
                     insert.state = state.as_deref().map(soundcraft_model::b64::encode);
                     insert.params.clone_from(&params);
                     insert.preset = format!("from {}", ins.plugin);
                     *cell = Some(insert);
+                    add_lanes(t, i, &lanes);
                 }
             }
             continue;
@@ -972,29 +1144,24 @@ fn place_plugins(s: &mut Session, inserts: &[PtxInsert], tracks: &HashMap<String
         let variant = crate::ptx_settings::is_autotune_variant(&ins.plugin);
         // Pro Tools' own EQ3 and Dyn3 become SoundCraft's built-in EQ and dynamics, with the
         // session's settings.
-        let use_stock = STOCK_AS_BUILTIN.load(std::sync::atomic::Ordering::Relaxed) || !inexact_stock(&ins.plugin);
+        // An installed plugin of the same name is the real thing: it wins.
+        let use_stock = installed_match(&ins.plugin, &installed, stereo).is_none();
         if let Some((builtin, params)) = ins.state.as_deref().filter(|_| use_stock).and_then(|d| crate::ptx_stock::stock_plugin(&ins.plugin, d)) {
             for (track, slot) in targets {
                 let Some(t) = s.track_mut(track) else { continue };
                 let slots = &mut t.mixer.inserts;
                 let free = slot.filter(|&i| slots.get(i).is_some_and(Option::is_none)).or_else(|| slots.iter().position(Option::is_none));
-                if let Some(cell) = free.and_then(|i| slots.get_mut(i)) {
+                if let Some(i) = free && let Some(cell) = slots.get_mut(i) {
                     let mut insert = soundcraft_model::Insert::new(builtin.to_string());
                     insert.params.clone_from(&params);
                     insert.preset = format!("from {}", ins.plugin);
                     *cell = Some(insert);
+                    add_lanes(t, i, &lanes);
                 }
             }
             continue;
         }
-        // A Soundtoys plugin that isn't installed becomes its parity plugin when the user chose that
-        // (its settings are not readable, so it starts from its defaults).
-        let parity = SOUNDTOYS_AS_PARITY
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .then(|| soundtoys_parity(&ins.plugin))
-            .flatten()
-            .filter(|_| installed_match(&ins.plugin, &installed, stereo).is_none());
-        let matched = installed_match(if variant { "Auto-Tune Pro" } else { parity.unwrap_or(&ins.plugin) }, &installed, stereo);
+        let matched = installed_match(if variant { "Auto-Tune Pro" } else { &ins.plugin }, &installed, stereo);
         match matched {
             Some(id) => {
                 let (state, params) = if variant {
@@ -1003,8 +1170,9 @@ fn place_plugins(s: &mut Session, inserts: &[PtxInsert], tracks: &HashMap<String
                     let params = ins.state.as_deref().map(crate::ptx_settings::autotune_params).unwrap_or_default();
                     // Written into the state too, so the editor opens on them (they are also sent to the plugin).
                     (fresh.as_deref().and_then(|f| crate::ptx_settings::autotune_state(f, &params)), params)
-                } else if parity.is_some() {
-                    (None, Default::default())
+                } else if let Some(p) = ins.state.as_deref().map(|d| air_params(&ins.plugin, &id, d)).filter(|p| !p.is_empty()) {
+                    // AIR: the values go to the plugin's parameters (its own state is not readable).
+                    (None, p)
                 } else {
                     (ins.state.as_deref().and_then(|c| crate::ptx_settings::convert(&id, c, &mut templates)), Default::default())
                 };
@@ -1012,21 +1180,45 @@ fn place_plugins(s: &mut Session, inserts: &[PtxInsert], tracks: &HashMap<String
                     let Some(t) = s.track_mut(track) else { continue };
                     let slots = &mut t.mixer.inserts;
                     let free = slot.filter(|&i| slots.get(i).is_some_and(Option::is_none)).or_else(|| slots.iter().position(Option::is_none));
-                    if let Some(cell) = free.and_then(|i| slots.get_mut(i)) {
+                    if let Some(i) = free && let Some(cell) = slots.get_mut(i) {
                         let mut insert = soundcraft_model::Insert::new(id.clone());
                         insert.state = state.as_deref().map(soundcraft_model::b64::encode);
                         insert.params.clone_from(&params);
-                        if variant || parity.is_some() {
+                        if variant {
                             insert.preset = format!("from {}", ins.plugin);
                         }
                         *cell = Some(insert);
+                        add_lanes(t, i, &lanes);
                     }
                 }
             }
-            None => match missing.iter_mut().find(|m| m.name == ins.plugin) {
-                Some(m) => m.targets.extend(targets),
-                None => missing.push(MissingPlugin { name: ins.plugin.clone(), targets }),
-            },
+            None => {
+                // A null placeholder holds the slot (shown faded, passes audio); the targets name
+                // the slot it took, so a substitute picked later replaces it.
+                let targets: Vec<(TrackId, Option<usize>)> = targets
+                    .into_iter()
+                    .map(|(track, slot)| {
+                        let Some(t) = s.track_mut(track) else { return (track, slot) };
+                        let slots = &mut t.mixer.inserts;
+                        let free = slot.filter(|&i| slots.get(i).is_some_and(Option::is_none)).or_else(|| slots.iter().position(Option::is_none));
+                        match free.and_then(|i| slots.get_mut(i).map(|c| (i, c))) {
+                            Some((i, cell)) => {
+                                *cell = Some(soundcraft_model::Insert::missing(&ins.plugin));
+                                (track, Some(i))
+                            }
+                            None => (track, slot),
+                        }
+                    })
+                    .collect();
+                let auto: Vec<_> = targets.iter().filter(|_| !lanes.is_empty()).map(|&(t, sl)| (t, sl, lanes.clone())).collect();
+                match missing.iter_mut().find(|m| m.name == ins.plugin) {
+                    Some(m) => {
+                        m.targets.extend(targets);
+                        m.lanes.extend(auto);
+                    }
+                    None => missing.push(MissingPlugin { name: ins.plugin.clone(), targets, lanes: auto }),
+                }
+            }
         }
     }
     missing
@@ -1059,7 +1251,7 @@ fn path_route(s: &mut Session, paths: &[PtxPath], main: Option<&str>, busses: &m
 
 /// Routes the imported tracks as the session had them: each track's output and sends, and the
 /// bus each track listens to (hardware inputs are left alone).
-fn place_routes(s: &mut Session, ptx: &Ptx, tracks: &HashMap<String, (TrackId, String)>) {
+fn place_routes(s: &mut Session, ptx: &Ptx, tracks: &HashMap<String, (TrackId, String)>, shift: u64) {
     let main = ptx.kinds.iter().position(|&k| k == 5).and_then(|i| ptx.routes.get(i)?.output.clone());
     let mut busses: HashMap<String, BusId> = HashMap::new();
     for (route, playlist) in ptx.routes.iter().zip(&ptx.active) {
@@ -1097,6 +1289,24 @@ fn place_routes(s: &mut Session, ptx: &Ptx, tracks: &HashMap<String, (TrackId, S
             }
             for (slot, send) in t.mixer.sends.iter_mut().zip(&sends) {
                 *slot = Some(send.clone());
+            }
+            let lane = |t: &mut soundcraft_model::Track, p: soundcraft_model::AutoParam, pts: &[(u64, f32)]| {
+                if pts.is_empty() {
+                    return;
+                }
+                let l = t.lane_mut(&p);
+                l.points.clear();
+                for &(at, db) in pts {
+                    l.set_point(Samples::try_from(at.saturating_sub(shift)).unwrap_or(Samples::MAX), db);
+                }
+            };
+            lane(t, soundcraft_model::AutoParam::Volume, &route.fader_auto);
+            // Sends keep their order (a send whose bus is unknown is left out, as above).
+            let kept = route.sends.iter().zip(&route.send_auto).filter(|((n, _), _)| ptx.paths.iter().any(|p| p.name == *n)).map(|(_, a)| a);
+            for (i, pts) in kept.enumerate().take(t.mixer.sends.len()) {
+                if let Ok(i) = u8::try_from(i) {
+                    lane(t, soundcraft_model::AutoParam::SendLevel(i), pts);
+                }
             }
         }
     }
@@ -1255,6 +1465,49 @@ fn apply_tempo(s: &mut Session, t: &PtxTempo, shift: u64) -> String {
     note
 }
 
+/// The audio file for a clip's stem (and the file the session lists for it), with the channel to
+/// take: `Beat.L` / `Beat.R` with no such file are the two sides of one stereo file `Beat`.
+fn audio_for(dir: &Path, entries: &[String], stem: &str, listed: Option<&str>) -> Option<(PathBuf, Option<usize>)> {
+    let side = stem.rsplit_once('.').filter(|(_, x)| *x == "L" || *x == "R");
+    find_audio(dir, entries, stem, listed).map(|f| (f, None)).or_else(|| side.and_then(|(base, x)| find_audio(dir, entries, base, None).map(|f| (f, Some(usize::from(x == "R"))))))
+}
+
+/// An audio file as read for an import.
+enum Decoded {
+    Audio(u32, soundcraft_audio_io::FileFormat, soundcraft_audio_io::AudioBuffer),
+    /// Every byte zero (a damaged copy): this many bytes.
+    Blank(usize),
+    Failed,
+}
+
+/// Reads and decodes `files`, a few at a time (the import's slowest part, disk and decoding).
+fn decode_all(files: Vec<PathBuf>) -> HashMap<PathBuf, Decoded> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8).min(files.len().max(1));
+    let out = std::sync::Mutex::new(HashMap::new());
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| {
+                while let Some(file) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let d = match read_file(file) {
+                        Ok(bytes) => {
+                            let ext = file.extension().and_then(|x| x.to_str()).map(str::to_ascii_lowercase);
+                            match soundcraft_audio_io::decode(&bytes, ext.as_deref()) {
+                                Ok((info, buf)) => Decoded::Audio(info.sample_rate, info.format, buf),
+                                Err(_) if !bytes.is_empty() && bytes.iter().all(|&x| x == 0) => Decoded::Blank(bytes.len()),
+                                Err(_) => Decoded::Failed,
+                            }
+                        }
+                        Err(_) => Decoded::Failed,
+                    };
+                    out.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(file.clone(), d);
+                }
+            });
+        }
+    });
+    out.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Opens a Pro Tools session as a new, unsaved session: one mono audio track per playlist and
 /// side (`.L` / `.R`), with each clip placed where Pro Tools has it. Returns the files it could
 /// not find. A session starting at the usual 1-hour mark is moved to start at zero.
@@ -1288,7 +1541,9 @@ pub fn open_ptx(e: &mut Engine, path: &str) -> Result<Vec<String>> {
         chosen.extend(best_per_family(&ptx.placements).into_iter().filter(|pl| !covered.contains(&family(pl))));
     }
     let mut placements: Vec<&PtxPlacement> = ptx.placements.iter().filter(|p| chosen.contains(p.playlist.as_str())).collect();
-    placements.sort_by_key(|p| order.get(p.playlist.as_str()).copied().unwrap_or(usize::MAX));
+    // Muted clips go down first: one left under a playing clip (a mono vocal muted on a stereo
+    // beat, In A Mix) must not cut into the clips that play over it.
+    placements.sort_by_key(|p| (order.get(p.playlist.as_str()).copied().unwrap_or(usize::MAX), !p.muted));
     let first = placements.iter().map(|p| p.position).min().unwrap_or(0);
     let side_of = |p: &PtxPlacement| ptx.clips.get(p.clip).and_then(|c| c.name.rsplit_once('.')).map(|(_, s)| s).filter(|s| *s == "L" || *s == "R");
     // A stereo track's clips come as .L / .R pairs: those playlists become two mono tracks (a few
@@ -1320,6 +1575,25 @@ pub fn open_ptx(e: &mut Engine, path: &str) -> Result<Vec<String>> {
             }
         }
     }
+    // Every audio file the clips use, read and decoded side by side (a few threads), once each.
+    let decoded = {
+        let mut files: Vec<PathBuf> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for p in &placements {
+            let Some(clip) = ptx.clips.get(p.clip).filter(|c| c.offset < PT_TICK_ZERO) else { continue };
+            let stem = file_stem(&clip.name);
+            if !seen.insert((stem.clone(), clip.file)) {
+                continue;
+            }
+            let listed = clip.file.and_then(|f| ptx.files.get(f)).map(String::as_str);
+            if let Some((f, _)) = audio_for(&dir, &entries, &stem, listed)
+                && !files.contains(&f)
+            {
+                files.push(f);
+            }
+        }
+        decode_all(files)
+    };
     for p in placements {
         let Some(clip) = ptx.clips.get(p.clip) else { continue };
         // A clip group: its offset slot holds a timeline tick, and it has no audio file of its own
@@ -1334,21 +1608,18 @@ pub fn open_ptx(e: &mut Engine, path: &str) -> Result<Vec<String>> {
             None => {
                 let listed = clip.file.and_then(|f| ptx.files.get(f)).map(String::as_str);
                 // `Beat.L` / `Beat.R` with no such file: the two sides of one stereo file `Beat`.
-                let side = stem.rsplit_once('.').filter(|(_, x)| *x == "L" || *x == "R");
-                let found = find_audio(&dir, &entries, &stem, listed).map(|f| (f, None)).or_else(|| side.and_then(|(base, x)| find_audio(&dir, &entries, base, None).map(|f| (f, Some(usize::from(x == "R"))))));
+                let found = audio_for(&dir, &entries, &stem, listed);
                 let loaded = found.and_then(|(file, pick)| {
-                    let bytes = read_file(&file).ok()?;
-                    let ext = file.extension().and_then(|x| x.to_str()).map(str::to_ascii_lowercase);
-                    let (rate, format, mut buf) = match soundcraft_audio_io::decode(&bytes, ext.as_deref()) {
-                        Ok((info, buf)) => (info.sample_rate, info.format, buf),
+                    let (rate, format, mut buf) = match decoded.get(&file)? {
+                        Decoded::Audio(rate, format, buf) => (*rate, *format, buf.clone()),
                         // A file whose bytes are all zero (a damaged copy: no header, no audio): keep its
                         // clips as silence, 24-bit mono, so the takes and comps still show.
-                        Err(_) if !bytes.is_empty() && bytes.iter().all(|&x| x == 0) => {
+                        Decoded::Blank(len) => {
                             let rate = if rate_set { s.sample_rate.hz() } else { 48_000 };
                             blank.push(file.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()));
-                            (rate, soundcraft_audio_io::FileFormat::Wav, soundcraft_audio_io::AudioBuffer::new(rate, 1, bytes.len() / 3))
+                            (rate, soundcraft_audio_io::FileFormat::Wav, soundcraft_audio_io::AudioBuffer::new(rate, 1, len / 3))
                         }
-                        Err(_) => return None,
+                        Decoded::Failed => return None,
                     };
                     if let Some(ch) = pick {
                         if buf.channels.len() < 2 {
@@ -1396,6 +1667,13 @@ pub fn open_ptx(e: &mut Engine, path: &str) -> Result<Vec<String>> {
         }
     }
     s.folder = Some(folder);
+    // Track colours the session set (both sides of a split stereo track take it).
+    for (id, pl) in tracks.values() {
+        let color = ptx.active.iter().position(|n| n == pl).and_then(|i| ptx.colors.get(i).copied().flatten());
+        if let (Some(c), Some(t)) = (color, s.track_mut(*id)) {
+            t.color = palette_color(c);
+        }
+    }
     // A stereo track came in as two mono tracks: pan them hard left and right, as its sides were.
     for (name, (id, pl)) in &tracks {
         let pan = if *name == format!("{pl} L") {
@@ -1409,11 +1687,11 @@ pub fn open_ptx(e: &mut Engine, path: &str) -> Result<Vec<String>> {
             t.mixer.pan = vec![pan];
         }
     }
-    place_routes(&mut s, &ptx, &tracks);
     // The rate is final here (the first file set it), so this is the shift every clip took.
     let shift = timeline_shift(first, s.sample_rate);
+    place_routes(&mut s, &ptx, &tracks, shift);
     let tempo_note = apply_tempo(&mut s, &ptx.tempo, shift);
-    let missing_plugins = place_plugins(&mut s, &ptx.inserts, &tracks);
+    let missing_plugins = place_plugins(&mut s, &ptx.inserts, &tracks, shift);
     e.replace_session(s);
     e.path = None;
     e.missing_plugins = missing_plugins;
@@ -1429,15 +1707,25 @@ pub fn open_ptx(e: &mut Engine, path: &str) -> Result<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn soundtoys_plugins_map_to_their_parity_plugins() {
-        assert_eq!(soundtoys_parity("MicroShift"), Some("Shifter"));
-        assert_eq!(soundtoys_parity("Little MicroShift"), Some("Shifter"));
-        assert_eq!(soundtoys_parity("Decapitator"), Some("Grit"));
-        assert_eq!(soundtoys_parity("EchoBoy"), None);
-    }
-
     use super::*;
+    #[test]
+    fn track_colors_skip_the_default_and_follow_the_track_index() {
+        // Track 1 coloured 43, track 0 left on the default, index 9 past the last track.
+        let block = |idx: u16, color: u16| -> Vec<u8> {
+            let mut v = vec![0x5a, 1, 0];
+            v.extend_from_slice(&10u32.to_le_bytes());
+            v.extend_from_slice(&TRACK_DISPLAY.to_le_bytes());
+            v.extend_from_slice(&idx.to_le_bytes());
+            v.extend_from_slice(&1u16.to_le_bytes());
+            v.extend_from_slice(&color.to_le_bytes());
+            v.extend_from_slice(&[0; 4]);
+            v
+        };
+        let b = [block(1, 43), block(0, DEFAULT_COLOR), block(9, 61)].concat();
+        assert_eq!(track_colors(&b, 3), vec![None, Some(43), None]);
+        assert_eq!(palette_color(43), palette_color(43));
+        assert_ne!(palette_color(43), palette_color(61));
+    }
 
     #[test]
     fn uad_2_plugins_match_their_uadx_versions() {
@@ -1528,6 +1816,53 @@ mod tests {
         v.extend_from_slice(&kind.to_le_bytes());
         v.extend_from_slice(payload);
         v
+    }
+
+    /// A plugin automation lane as Pro Tools writes it: breakpoints, then the parameter's name.
+    fn lane(name: &str, points: &[(u32, i32)]) -> Vec<u8> {
+        let mut p = vec![0x01, 0x46, 0x01, 0x00, 0, 0, 0, 0, 0, 0];
+        p.extend_from_slice(&u32::try_from(points.len()).unwrap().to_le_bytes());
+        p.extend_from_slice(&4u16.to_le_bytes());
+        p.extend_from_slice(&[0; 6]);
+        for &(at, v) in points {
+            p.extend_from_slice(&at.to_le_bytes());
+            p.extend_from_slice(&v.to_le_bytes());
+        }
+        p.extend_from_slice(&[0, 0]);
+        let mut inner = block(BREAKPOINTS, &p);
+        inner.extend(named(name));
+        block(AUTOMATION_LANE, &inner)
+    }
+
+    #[test]
+    fn plugin_automation_reads_moving_lanes_by_name() {
+        let mut lanes = lane("Mix", &[(0, -(1 << 30)), (3_111_119, (1 << 30) - 1), (3_158_666, -(1 << 30))]);
+        lanes.extend(lane("Feedback", &[(0, 0)]));
+        let b = block(PLUGIN_AUTOMATION, &lanes);
+        let got = plugin_lanes(&b, 0, b.len());
+        assert_eq!(got.len(), 1, "a one-point lane is left out");
+        assert_eq!(got[0].name, "Mix");
+        let pts: Vec<(u64, f32)> = got[0].points.iter().map(|&(a, v)| (a, (v * 100.0).round() / 100.0)).collect();
+        assert_eq!(pts, vec![(0, 0.0), (3_111_119, 1.0), (3_158_666, 0.0)]);
+    }
+
+    #[test]
+    fn send_level_lane_reads_tenths_of_a_db_and_skips_flat_lanes() {
+        let lane = |points: &[(u32, i16)]| {
+            let mut p = vec![0x01, 0x46, 0x01, 0x00, 0, 0, 0, 0, 0, 0];
+            p.extend_from_slice(&u32::try_from(points.len()).unwrap().to_le_bytes());
+            p.extend_from_slice(&2u16.to_le_bytes());
+            p.extend_from_slice(&[0; 6]);
+            for &(at, v) in points {
+                p.extend_from_slice(&at.to_le_bytes());
+                p.extend_from_slice(&v.to_le_bytes());
+            }
+            block(MIXER_LANE, &p)
+        };
+        let b = lane(&[(0, -1440), (1_491_178, 37), (1_536_025, -1440)]);
+        assert_eq!(level_lane(&b, 0), vec![(0, -144.0), (1_491_178, 3.7), (1_536_025, -144.0)]);
+        let flat = lane(&[(0, -1440), (158_760_000, -1440)]);
+        assert!(level_lane(&flat, 0).is_empty());
     }
 
     fn named(name: &str) -> Vec<u8> {
@@ -1814,7 +2149,7 @@ mod tests {
             output: Some(output.to_string()),
             fader_db: None,
             pan: None,
-            sends: Vec::new(),
+            ..Default::default()
         };
         let ptx = Ptx {
             active: ["Beat", "Print", "Master 1"].map(str::to_string).to_vec(),
@@ -1828,7 +2163,7 @@ mod tests {
         for name in ["Beat", "Print"] {
             tracks.insert(name.to_string(), (s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some(name)), name.to_string()));
         }
-        place_routes(&mut s, &ptx, &tracks);
+        place_routes(&mut s, &ptx, &tracks, 0);
         let bus = s.bus_by_name("Out 3-4").map(|b| b.id);
         assert!(bus.is_some(), "a bus named after the output path");
         let mixer = |n: &str| tracks.get(n).and_then(|(id, _)| s.track(*id)).map(|t| (t.mixer.input.clone(), t.mixer.output.clone()));

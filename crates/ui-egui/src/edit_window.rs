@@ -2666,8 +2666,17 @@ fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, 
         let scale = if *fine { 0.1 } else { 1.0 };
         *pos = (anchor.1 + (anchor.0 - p.y) / CLIP_FADER_TRAVEL * scale).clamp(0.0, 1.0);
         let db = crate::widgets::clip_gain_from_pos(*pos);
-        if s.find_clip(*clip).is_some_and(|(_, c)| (c.gain_db - db).abs() > 0.001) {
-            let _ = app.engine.execute_merged("clip.gain", &json!({"clips": [clip.0], "db": db}), &format!("clip_gain:{}", clip.0));
+        if let Some((_, c)) = s.find_clip(*clip)
+            && (c.gain_db - db).abs() > 0.001
+        {
+            // A selected clip takes the other selected clips along: each moves by the same amount,
+            // keeping their levels apart (as in Pro Tools).
+            let clips: Vec<u64> = if s.edit.selected_clips.len() > 1 && s.edit.selected_clips.contains(clip) {
+                s.edit.selected_clips.iter().map(|x| x.0).collect()
+            } else {
+                vec![clip.0]
+            };
+            let _ = app.engine.execute_merged("clip.gain", &json!({"clips": clips, "delta_db": db - c.gain_db}), &format!("clip_gain:{}", clip.0));
         }
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
         if !*handle {
@@ -2787,8 +2796,14 @@ fn gain_text_edit(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, tl
     }
     let (enter, escape) = child.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
     if enter && let Some(db) = parse_gain_db(&text) {
-        let _ = app.engine.execute("edit.select", &json!({"clips": [id.0]}));
-        let _ = app.run("clip.gain", json!({"clips": [id.0], "db": db}));
+        // Typed on one of several selected clips: every selected clip takes the value.
+        let selected = app.engine.session().edit.selected_clips.clone();
+        if selected.len() > 1 && selected.contains(&id) {
+            let _ = app.run("clip.gain", json!({"clips": selected.iter().map(|x| x.0).collect::<Vec<_>>(), "db": db}));
+        } else {
+            let _ = app.engine.execute("edit.select", &json!({"clips": [id.0]}));
+            let _ = app.run("clip.gain", json!({"clips": [id.0], "db": db}));
+        }
     }
     if enter || escape || resp.lost_focus() {
         child.ctx().data_mut(|d| d.remove_temp::<ClipGainEdit>(clip_gain_edit_id()));

@@ -36,10 +36,12 @@ mod transport;
 mod video;
 mod view;
 mod view_more;
+mod vst2;
 mod vst3;
 mod zoom_toggle;
 
 pub use file::bounce_job;
+pub use clap::plugin_info;
 
 pub(crate) use edit::remember_selection;
 
@@ -131,6 +133,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(setup_more::specs());
         v.extend(clap::specs());
         v.extend(vst3::specs());
+        v.extend(vst2::specs());
         v.extend(surround::specs());
         v.extend(plugin_state::specs());
         v.extend(instrument::specs());

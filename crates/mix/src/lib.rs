@@ -80,6 +80,7 @@ pub const INSTRUMENT_SLOT: usize = usize::MAX;
 pub fn is_third_party(id: &str) -> bool {
     id.starts_with(soundcraft_clap_host::ID_PREFIX)
         || id.starts_with(soundcraft_vst3_host::ID_PREFIX)
+        || id.starts_with(soundcraft_vst2_host::ID_PREFIX)
         || id.starts_with(soundcraft_au_host::ID_PREFIX)
 }
 
@@ -428,6 +429,9 @@ impl SlotCtx<'_> {
 
     /// A new instance for `ins` on track `t`, slot `idx`, prepared for `ch` channels.
     fn make(&mut self, t: TrackId, idx: usize, ins: &soundcraft_model::Insert, ch: usize) -> Option<PluginSlot> {
+        if ins.missing_name().is_some() {
+            return None;
+        }
         let third = is_third_party(&ins.plugin);
         let plugin = if third && self.external {
             match self.adopt.remove(&(t, idx)) {
@@ -2516,9 +2520,13 @@ impl PrintChain {
 
 /// A built-in plugin, else a hosted CLAP plugin (`clap:<id>`).
 fn create_plugin(id: &str) -> Option<Box<dyn Plugin>> {
+    if id.starts_with(soundcraft_model::Insert::MISSING_PREFIX) {
+        return None;
+    }
     soundcraft_dsp::create(id)
         .or_else(|| soundcraft_clap_host::create(id))
         .or_else(|| soundcraft_vst3_host::create(id))
+        .or_else(|| soundcraft_vst2_host::create(id))
         .or_else(|| soundcraft_au_host::create(id))
 }
 
@@ -2839,6 +2847,14 @@ mod tests {
         ins.params.insert("gain".into(), -6.0);
         s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
         let _ = render_range(&s, Range::new(0, 4800), 512);
+    }
+
+    #[test]
+    fn a_missing_plugin_placeholder_passes_audio_unchanged() {
+        let (mut s, t) = session_with_dc(0.5, 4800);
+        let dry = render_range(&s, Range::new(0, 4800), 512);
+        s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::missing("Some Plugin"));
+        assert_eq!(render_range(&s, Range::new(0, 4800), 512), dry);
     }
 
     /// A built-in gain behind a third-party id, with a log of parameter sets.

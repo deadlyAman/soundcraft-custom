@@ -211,6 +211,7 @@ pub fn window(app: &mut SoundApp, ctx: &egui::Context) {
         ui.horizontal(|ui| {
             ui.strong(format!("VST3: {}", s.cache.count(Format::Vst3)));
             ui.strong(format!("CLAP: {}", s.cache.count(Format::Clap)));
+            ui.strong(format!("VST2: {}", s.cache.count(Format::Vst2)));
             if cfg!(target_os = "macos") {
                 ui.strong(format!("AU: {}", soundcraft_au_host::scan().len()));
             }

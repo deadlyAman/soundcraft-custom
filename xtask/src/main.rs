@@ -25,6 +25,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("dsp", 1),
     ("clap-host", 1),
     ("vst3-host", 1),
+    ("vst2-host", 1),
     ("au-host", 1),
     ("asio", 1),
     ("editor-scale", 1),

@@ -420,6 +420,85 @@ fn ffbs_state(template: &[u8], data: &[u8]) -> Option<Vec<u8>> {
 /// Fresh states already made: plugin id -> its default state.
 static FRESH: Mutex<Option<HashMap<String, Option<Vec<u8>>>>> = Mutex::new(None);
 
+/// Where the child-process results are kept between runs ([`set_probe_cache`]); unset, they last
+/// only as long as the process.
+static PROBE_CACHE: OnceLock<PathBuf> = OnceLock::new();
+/// The saved results, read once from [`PROBE_CACHE`].
+static DISK: Mutex<Option<ProbeCache>> = Mutex::new(None);
+
+/// Child-process results that outlive the app: each plugin's default state and settings checks,
+/// each with the plugin version it came from (a newer version is asked again).
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct ProbeCache {
+    /// Plugin id -> (version, default state as base64).
+    #[serde(default)]
+    fresh: HashMap<String, (String, String)>,
+    /// `id|<format tag hex>` -> (version, loaded).
+    #[serde(default)]
+    verdicts: HashMap<String, (String, bool)>,
+}
+
+/// Keeps the child-process results in `file` (JSON), so a plugin's default state and settings
+/// checks are made once, not on every import (each is a child process that loads the plugin).
+pub fn set_probe_cache(file: PathBuf) {
+    let _ = PROBE_CACHE.set(file);
+}
+
+/// The installed version of `id` (VST3: the scan's version and file time), "" when unknown.
+fn plugin_version(id: &str) -> String {
+    let Some(d) = soundcraft_vst3_host::cached().unwrap_or_default().into_iter().find(|d| d.id == id) else { return String::new() };
+    let time = crate::io::modified_secs(&d.path);
+    format!("{} {time}", d.version)
+}
+
+/// Runs `f` on the saved results (read from disk on first use).
+fn with_disk<T>(f: impl FnOnce(&mut ProbeCache) -> T) -> T {
+    let mut g = DISK.lock().unwrap_or_else(PoisonError::into_inner);
+    let c = g.get_or_insert_with(|| PROBE_CACHE.get().and_then(|p| crate::io::read_file(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default());
+    f(c)
+}
+
+/// Writes the saved results back.
+fn save_disk() {
+    let Some(path) = PROBE_CACHE.get() else { return };
+    let Some(json) = DISK.lock().unwrap_or_else(PoisonError::into_inner).as_ref().and_then(|c| serde_json::to_vec(c).ok()) else { return };
+    if let Err(e) = crate::io::replace_file(&path.with_extension("tmp"), path, &json) {
+        log::warn!("plugin defaults cache: {e}");
+    }
+}
+
+/// Makes the default states of `ids` at once, a child process each (a few at a time), so an
+/// import doesn't wait for them one after another. Without a child to run, nothing (plugins are
+/// not loaded side by side in this process).
+pub fn prefetch_fresh(ids: &[String]) {
+    if PROBE_EXE.get().is_none() {
+        return;
+    }
+    let known: Vec<String> = {
+        let g = FRESH.lock().unwrap_or_else(PoisonError::into_inner);
+        ids.iter().filter(|id| g.as_ref().is_none_or(|m| !m.contains_key(*id))).cloned().collect()
+    };
+    let mut todo: Vec<String> = known.into_iter().filter(|id| soundcraft_mix::is_third_party(id) && disk_fresh(id).is_none()).collect();
+    todo.sort();
+    todo.dedup();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|sc| {
+        for _ in 0..todo.len().min(4) {
+            sc.spawn(|| {
+                while let Some(id) = todo.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let _ = fresh_state(id);
+                }
+            });
+        }
+    });
+}
+
+/// `id`'s saved default state, when saved for the installed version.
+fn disk_fresh(id: &str) -> Option<Vec<u8>> {
+    let v = plugin_version(id);
+    with_disk(|c| c.fresh.get(id).filter(|(ver, _)| *ver == v).and_then(|(_, s)| soundcraft_model::b64::decode(s)))
+}
+
 /// `id`'s default state, made once per plugin. An import runs on a worker thread while the open
 /// session's plugins are alive on the others: loading a second instance of such a plugin in this
 /// process crashed it (Waves while another Waves plugin was live), so the instance is made in a
@@ -427,6 +506,10 @@ static FRESH: Mutex<Option<HashMap<String, Option<Vec<u8>>>>> = Mutex::new(None)
 pub fn fresh_state(id: &str) -> Option<Vec<u8>> {
     if let Some(s) = FRESH.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new).get(id) {
         return s.clone();
+    }
+    if let Some(s) = disk_fresh(id) {
+        FRESH.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new).insert(id.to_string(), Some(s.clone()));
+        return Some(s);
     }
     crate::io::import_note("Preparing plugin settings");
     let state = match PROBE_EXE.get() {
@@ -451,6 +534,12 @@ pub fn fresh_state(id: &str) -> Option<Vec<u8>> {
     };
     crate::io::import_note("");
     FRESH.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new).insert(id.to_string(), state.clone());
+    // Only a state that was made is kept: a failure may be passing (a timeout).
+    if let Some(st) = &state {
+        let v = plugin_version(id);
+        with_disk(|c| c.fresh.insert(id.to_string(), (v, soundcraft_model::b64::encode(st))));
+        save_disk();
+    }
     state
 }
 
@@ -472,6 +561,13 @@ fn state_loads_in_child(id: &str, state: &[u8]) -> bool {
     if let Some(&v) = VERDICTS.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new).get(&key) {
         return v;
     }
+    let disk_key = format!("{id}|{}", key.1.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    let version = plugin_version(id);
+    if let Some(v) = with_disk(|c| c.verdicts.get(&disk_key).filter(|(ver, _)| *ver == version).map(|(_, v)| *v)) {
+        VERDICTS.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new).insert(key, v);
+        return v;
+    }
+    let mut timed_out = false;
     let ok = PROBE_EXE.get().is_some_and(|exe| {
         let vst3: Vec<_> = soundcraft_vst3_host::cached().unwrap_or_default().into_iter().filter(|d| d.id == id).collect();
         crate::io::import_note(&format!("Checking plugin settings: {}", vst3.first().map_or(id, |d| d.name.as_str())));
@@ -488,7 +584,10 @@ fn state_loads_in_child(id: &str, state: &[u8]) -> bool {
         if !ok {
             let how = match &ran {
                 Some(Ok((_, Some(s)))) if !s.success() => crate::plugin_scan::exit_text(s),
-                Some(Ok((_, None))) => "timed out".to_string(),
+                Some(Ok((_, None))) => {
+                    timed_out = true;
+                    "timed out".to_string()
+                }
                 _ => "refused".to_string(),
             };
             log::warn!("{id}: the session's settings failed the check in a child process ({how}); it starts from its defaults");
@@ -496,6 +595,12 @@ fn state_loads_in_child(id: &str, state: &[u8]) -> bool {
         ok
     });
     VERDICTS.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new).insert(key, ok);
+    // Kept for later runs, but not a timeout (the machine may just have been busy) or a run
+    // without a child.
+    if PROBE_EXE.get().is_some() && !timed_out {
+        with_disk(|c| c.verdicts.insert(disk_key, (version, ok)));
+        save_disk();
+    }
     ok
 }
 

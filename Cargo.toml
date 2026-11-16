@@ -4,7 +4,7 @@ members = ["crates/*", "apps/*", "xtask"]
 default-members = ["crates/*", "apps/*", "xtask"]
 
 [workspace.package]
-version = "0.15.1-custom.15"
+version = "0.15.1-custom.16"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.90"
@@ -19,6 +19,7 @@ soundcraft-video = { path = "crates/video" }
 soundcraft-dsp = { path = "crates/dsp" }
 soundcraft-clap-host = { path = "crates/clap-host" }
 soundcraft-vst3-host = { path = "crates/vst3-host" }
+soundcraft-vst2-host = { path = "crates/vst2-host" }
 soundcraft-au-host = { path = "crates/au-host" }
 soundcraft-asio = { path = "crates/asio" }
 soundcraft-editor-scale = { path = "crates/editor-scale" }

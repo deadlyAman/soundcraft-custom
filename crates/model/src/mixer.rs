@@ -459,6 +459,19 @@ fn yes() -> bool {
 }
 
 impl Insert {
+    /// Plugin id prefix of a placeholder for a plugin that is not installed.
+    pub const MISSING_PREFIX: &'static str = "missing:";
+
+    /// A null placeholder for the uninstalled plugin `name`: keeps the slot, passes audio unchanged.
+    pub fn missing(name: &str) -> Self {
+        Insert::new(format!("{}{name}", Self::MISSING_PREFIX))
+    }
+
+    /// The original plugin name when this is a missing-plugin placeholder.
+    pub fn missing_name(&self) -> Option<&str> {
+        self.plugin.strip_prefix(Self::MISSING_PREFIX)
+    }
+
     pub fn new(plugin: impl Into<String>) -> Self {
         Insert {
             plugin: plugin.into(),

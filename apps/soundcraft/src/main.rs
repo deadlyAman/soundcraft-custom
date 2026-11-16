@@ -343,6 +343,10 @@ fn main() -> eframe::Result {
     if let Ok(exe) = std::env::current_exe() {
         soundcraft_engine::ptx_settings::set_probe_exe(exe);
     }
+    // Plugin default states and settings checks, kept between runs: imports skip those child processes.
+    if let Some(dir) = config::config_dir() {
+        soundcraft_engine::ptx_settings::set_probe_cache(dir.join("plugin-defaults.json"));
+    }
     // First, so every start-up record (and the engine's panic hook, installed with the first
     // Engine) is captured; see `logging`.
     let logger = logging::install();

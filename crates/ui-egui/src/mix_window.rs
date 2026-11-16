@@ -654,7 +654,10 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     let resp = ui.interact(r, ui.id().with(("ins", id.0, slot)), Sense::click_and_drag());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Insert {}", (b'A' + slot as u8) as char)));
     let info = ins.as_ref().and_then(|i| plugin_info(&i.plugin));
-    let name = ins.as_ref().map(|i| info.map_or(i.plugin.as_str(), |p| p.short_name)).unwrap_or_default();
+    let name = ins.as_ref().map(|i| info.map_or_else(|| i.missing_name().unwrap_or(i.plugin.as_str()), |p| p.short_name)).unwrap_or_default();
+    // Not installed (a placeholder from an imported session, or a plugin since removed): drawn
+    // dark and faded, null in the signal path, same menu as any insert.
+    let missing = ins.is_some() && info.is_none();
     match &ins {
         None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot, track_tint(t.slot_empty, track.color, TRACK_TINT_EMPTY)),
         Some(i) => {
@@ -667,7 +670,8 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
             } else {
                 track_faces(t.slot_face, track.color)
             };
-            let color = if info.is_some() { t.text } else { t.text_dim };
+            let faces = if missing { faces.map(|c| c.lerp_to_gamma(t.slot_empty, 0.55).lerp_to_gamma(Color32::BLACK, 0.3)) } else { faces };
+            let color = if missing { t.text_dim.gamma_multiply(0.7) } else { t.text };
             used_slot(ui.painter(), r, faces, Mark::Dot, name, color, None);
             if i.print {
                 let badge = ui.painter().layout_no_wrap("P".into(), bold(8.0), t.text);
@@ -701,6 +705,8 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     if resp.clicked() && ins.is_some() {
         if ui.input(|i| i.modifiers.command) {
             let _ = app.run("mix.insert_bypass", json!({"track": id.0, "slot": slot}));
+        } else if missing {
+            app.ui.status = format!("{name} is not installed: audio passes through unchanged");
         } else if app.player.as_ref().is_some_and(|p| p.has_editor(id, slot)) {
             // A hosted plugin's own editor opens on click, not its parameter menu.
             if let Err(e) = app.open_slot_editor(id, slot) {
@@ -711,7 +717,9 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
         }
     }
     let cmd = if ui.ctx().os().is_mac() { "⌘" } else { "Ctrl+" };
-    let tip = if ins.is_some() && app.player.as_ref().is_some_and(|p| p.has_editor(id, slot)) {
+    let tip = if missing {
+        format!("{name}: not installed, passes audio unchanged · {cmd}click to bypass · right-click to replace")
+    } else if ins.is_some() && app.player.as_ref().is_some_and(|p| p.has_editor(id, slot)) {
         format!("{name}: click to open the plugin's editor · {cmd}click to bypass · right-click to change")
     } else {
         format!("{name}: click to open · {cmd}click to bypass · right-click to change")
@@ -1006,13 +1014,16 @@ fn plugin_search(ui: &mut Ui, search: &MenuSearch, instruments: bool) -> Option<
     let mut built_in: Vec<&soundcraft_dsp::PluginInfo> =
         soundcraft_dsp::plugins().iter().copied().filter(|p| p.is_instrument == instruments && search.matches(p.name)).collect();
     built_in.sort_by_cached_key(|p| p.name.to_lowercase());
-    let (clap, vst3) = (soundcraft_clap_host::cached(), soundcraft_vst3_host::cached());
+    let (clap, vst3, vst2) = (soundcraft_clap_host::cached(), soundcraft_vst3_host::cached(), soundcraft_vst2_host::cached());
     let mut hosted: Vec<(MenuPlugin, &str)> = Vec::new();
     for d in clap.iter().flatten().filter(|d| d.is_instrument == instruments) {
         hosted.push((MenuPlugin { id: d.id.clone(), name: d.name.clone(), vendor: d.vendor.clone() }, "CLAP"));
     }
     for d in vst3.iter().flatten().filter(|d| d.is_instrument == instruments) {
         hosted.push((MenuPlugin { id: d.id.clone(), name: d.name.clone(), vendor: d.vendor.clone() }, "VST3"));
+    }
+    for d in vst2.iter().flatten().filter(|d| d.is_instrument == instruments) {
+        hosted.push((MenuPlugin { id: d.id.clone(), name: d.name.clone(), vendor: d.vendor.clone() }, "VST2"));
     }
     for d in soundcraft_au_host::scan().into_iter().filter(|d| d.is_instrument == instruments) {
         hosted.push((MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }, "AU"));
@@ -1031,7 +1042,7 @@ fn plugin_search(ui: &mut Ui, search: &MenuSearch, instruments: bool) -> Option<
     if n == 0 {
         ui.weak("No matches");
     }
-    if clap.is_none() || vst3.is_none() {
+    if clap.is_none() || vst3.is_none() || vst2.is_none() {
         ui.separator();
         ui.horizontal(|ui| {
             if clap.is_none() && ui.small_button("Scan CLAP").clicked() {
@@ -1039,6 +1050,9 @@ fn plugin_search(ui: &mut Ui, search: &MenuSearch, instruments: bool) -> Option<
             }
             if vst3.is_none() && ui.small_button("Scan VST3").clicked() {
                 soundcraft_vst3_host::scan();
+            }
+            if vst2.is_none() && ui.small_button("Scan VST2").clicked() {
+                soundcraft_vst2_host::scan();
             }
         });
     }
@@ -1125,7 +1139,7 @@ struct MenuPlugin {
     vendor: String,
 }
 
-/// The CLAP, VST3 and (on macOS) Audio Units submenus, of effects or of instruments; returns the
+/// The CLAP, VST3, VST2 and (on macOS) Audio Units submenus, of effects or of instruments; returns the
 /// id picked. Each format is scanned the first time its submenu opens, then cached by its host.
 fn hosted_menus(ui: &mut Ui, instruments: bool) -> Option<String> {
     let mut picked = None;
@@ -1138,6 +1152,12 @@ fn hosted_menus(ui: &mut Ui, instruments: bool) -> Option<String> {
     ui.menu_button("VST3", |ui| {
         let list = soundcraft_vst3_host::scan().into_iter().filter(|d| d.is_instrument == instruments);
         if let Some(p) = vendor_menus(ui, list.map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect(), "No VST3 plugins found") {
+            picked = Some(p);
+        }
+    });
+    ui.menu_button("VST2", |ui| {
+        let list = soundcraft_vst2_host::scan().into_iter().filter(|d| d.is_instrument == instruments);
+        if let Some(p) = vendor_menus(ui, list.map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect(), "No VST2 plugins found") {
             picked = Some(p);
         }
     });
@@ -1187,6 +1207,7 @@ pub fn plugin_info(id: &str) -> Option<&'static soundcraft_dsp::PluginInfo> {
     soundcraft_dsp::plugin_info(id)
         .or_else(|| soundcraft_clap_host::plugin_info(id))
         .or_else(|| soundcraft_vst3_host::plugin_info(id))
+        .or_else(|| soundcraft_vst2_host::plugin_info(id))
         .or_else(|| soundcraft_au_host::plugin_info(id))
 }
 

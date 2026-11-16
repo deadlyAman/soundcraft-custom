@@ -431,7 +431,7 @@ fn page(app: &mut SoundApp, ui: &mut egui::Ui) {
 /// Delete Plugin Scan forgets the list for troubleshooting.
 fn plugins_page(app: &mut SoundApp, ui: &mut egui::Ui) {
     let s = &mut app.extra.plugin_scanner;
-    ui.label(format!("VST3: {}   CLAP: {}", s.cache.count(Format::Vst3), s.cache.count(Format::Clap)));
+    ui.label(format!("VST3: {}   CLAP: {}   VST2: {}", s.cache.count(Format::Vst3), s.cache.count(Format::Clap), s.cache.count(Format::Vst2)));
     note(ui, &format!("Last scan: {}", ago(s.cache.scanned_at)));
     ui.add_space(6.0);
     let idle = !s.scanning() && s.can_scan();

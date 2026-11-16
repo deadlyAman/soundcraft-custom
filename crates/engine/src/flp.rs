@@ -372,10 +372,18 @@ fn place_chain(s: &mut Session, track: TrackId, plugins: &[Plugin], installed: &
                     *cell = Some(Insert::new(id));
                 }
             }
-            None => match missing.iter_mut().find(|m| m.name == p.name) {
-                Some(m) => m.targets.push((track, Some(p.slot))),
-                None => missing.push(MissingPlugin { name: p.name.clone(), targets: vec![(track, Some(p.slot))] }),
-            },
+            None => {
+                // A null placeholder holds the slot: shown faded, passes audio unchanged.
+                if let Some(cell) = s.track_mut(track).and_then(|t| t.mixer.inserts.get_mut(p.slot))
+                    && cell.is_none()
+                {
+                    *cell = Some(Insert::missing(&p.name));
+                }
+                match missing.iter_mut().find(|m| m.name == p.name) {
+                    Some(m) => m.targets.push((track, Some(p.slot))),
+                    None => missing.push(MissingPlugin { name: p.name.clone(), targets: vec![(track, Some(p.slot))], lanes: Vec::new() }),
+                }
+            }
         }
     }
 }
@@ -817,7 +825,7 @@ mod tests {
     }
 
     #[test]
-    fn plugins_are_placed_by_id_and_unmatched_ones_listed() {
+    fn plugins_are_placed_by_id_and_unmatched_ones_listed_as_placeholders() {
         let mut s = Session::default();
         let track = s.add_track(TrackKind::Audio, ChannelFormat::for_channels(1), Some("rec"));
         let installed = vec![("clap:com.FabFilter.Pro-Q.4".to_string(), "Pro-Q 4".to_string()), ("vst3:AB".to_string(), "Other".to_string())];
@@ -828,7 +836,8 @@ mod tests {
         let mut missing = Vec::new();
         place_chain(&mut s, track, &plugins, &installed, &mut missing);
         let inserts = &s.track(track).unwrap().mixer.inserts;
-        assert!(inserts[0].is_none());
+        // The missing one keeps its slot as a null placeholder.
+        assert_eq!(inserts[0].as_ref().and_then(Insert::missing_name), Some("Fruity Soft Clipper"));
         assert_eq!(inserts[1].as_ref().map(|i| i.plugin.as_str()), Some("clap:com.FabFilter.Pro-Q.4"));
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].name, "Fruity Soft Clipper");

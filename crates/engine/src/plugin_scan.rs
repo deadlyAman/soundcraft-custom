@@ -15,6 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 use soundcraft_clap_host::ClapDescriptor;
+use soundcraft_vst2_host::Vst2Descriptor;
 use soundcraft_vst3_host::Vst3Descriptor;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -42,15 +43,17 @@ const PROBE_MARK: &str = "SOUNDCRAFT-PROBE ";
 pub enum Format {
     Vst3,
     Clap,
+    Vst2,
 }
 
 impl Format {
-    pub const ALL: [Format; 2] = [Format::Vst3, Format::Clap];
+    pub const ALL: [Format; 3] = [Format::Vst3, Format::Clap, Format::Vst2];
 
     pub fn name(self) -> &'static str {
         match self {
             Format::Vst3 => "VST3",
             Format::Clap => "CLAP",
+            Format::Vst2 => "VST2",
         }
     }
 
@@ -59,6 +62,7 @@ impl Format {
         match self {
             Format::Vst3 => "vst3",
             Format::Clap => "clap",
+            Format::Vst2 => "vst2",
         }
     }
 
@@ -80,6 +84,7 @@ impl Stamp {
         let binary = match format {
             Format::Vst3 => soundcraft_vst3_host::scan::bundle_binary(path),
             Format::Clap => soundcraft_clap_host::scan::bundle_executable(path),
+            Format::Vst2 => Some(path.to_path_buf()),
         };
         let meta = binary.as_deref().and_then(|b| std::fs::metadata(b).ok()).or_else(|| std::fs::metadata(path).ok());
         meta.map_or_else(Stamp::default, |m| Stamp {
@@ -95,11 +100,12 @@ impl Stamp {
 pub struct Probed {
     pub vst3: Vec<Vst3Descriptor>,
     pub clap: Vec<ClapDescriptor>,
+    pub vst2: Vec<Vst2Descriptor>,
 }
 
 impl Probed {
     fn ids(&self) -> impl Iterator<Item = &str> {
-        self.vst3.iter().map(|d| d.id.as_str()).chain(self.clap.iter().map(|d| d.id.as_str()))
+        self.vst3.iter().map(|d| d.id.as_str()).chain(self.clap.iter().map(|d| d.id.as_str())).chain(self.vst2.iter().map(|d| d.id.as_str()))
     }
 }
 
@@ -185,11 +191,20 @@ impl PluginCache {
         v
     }
 
+    /// The VST2 plugins, as the host lists them.
+    pub fn vst2(&self) -> Vec<Vst2Descriptor> {
+        let mut seen = HashSet::new();
+        let mut v: Vec<Vst2Descriptor> = self.files.iter().flat_map(|f| &f.plugins.vst2).filter(|d| seen.insert(d.id.clone())).cloned().collect();
+        v.sort_by_cached_key(|d| d.name.to_lowercase());
+        v
+    }
+
     /// How many plugins of `format` the scan found.
     pub fn count(&self, format: Format) -> usize {
         match format {
             Format::Vst3 => self.vst3().len(),
             Format::Clap => self.clap().len(),
+            Format::Vst2 => self.vst2().len(),
         }
     }
 
@@ -197,6 +212,7 @@ impl PluginCache {
     pub fn apply_to_hosts(&self) {
         soundcraft_vst3_host::set_scanned(self.vst3());
         soundcraft_clap_host::set_scanned(self.clap());
+        soundcraft_vst2_host::set_scanned(self.vst2());
     }
 
     fn ids(&self) -> HashSet<String> {
@@ -240,6 +256,7 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
 pub fn search_dirs(extra: &[PathBuf]) -> Vec<(Format, PathBuf)> {
     let mut v: Vec<(Format, PathBuf)> = soundcraft_vst3_host::scan::default_search_paths().into_iter().map(|d| (Format::Vst3, d)).collect();
     v.extend(soundcraft_clap_host::scan::default_search_paths().into_iter().map(|d| (Format::Clap, d)));
+    v.extend(soundcraft_vst2_host::scan::default_search_paths().into_iter().map(|d| (Format::Vst2, d)));
     for d in extra {
         for f in Format::ALL {
             if !v.contains(&(f, d.clone())) {
@@ -266,6 +283,7 @@ pub fn list_candidates(dirs: &[(Format, PathBuf)]) -> Vec<Candidate> {
         let found = match format {
             Format::Vst3 => soundcraft_vst3_host::scan::find_bundles(&mine),
             Format::Clap => soundcraft_clap_host::scan::find_bundles(&mine),
+            Format::Vst2 => soundcraft_vst2_host::scan::find_bundles(&mine),
         };
         let mut seen = HashSet::new();
         for path in found.into_iter().filter(|p| seen.insert(p.clone())) {
@@ -476,6 +494,7 @@ pub fn probe_in_process(format: Format, path: &Path) -> Result<Probed, String> {
     match format {
         Format::Vst3 => soundcraft_vst3_host::load_bundle(path).map(|vst3| Probed { vst3, ..Probed::default() }).map_err(|e| e.to_string()),
         Format::Clap => soundcraft_clap_host::load_bundle(path).map(|clap| Probed { clap, ..Probed::default() }).map_err(|e| e.to_string()),
+        Format::Vst2 => soundcraft_vst2_host::load_bundle(path).map(|vst2| Probed { vst2, ..Probed::default() }).map_err(|e| e.to_string()),
     }
 }
 
@@ -488,7 +507,7 @@ pub fn probe_command_line(args: &[String]) -> Option<i32> {
     soundcraft_vst3_host::quiet_crash_dialogs();
     let result = match (args.get(1).and_then(|f| Format::from_arg(f)), args.get(2)) {
         (Some(format), Some(path)) => probe_in_process(format, Path::new(path)),
-        _ => Err(format!("usage: {PROBE_ARG} vst3|clap <path>")),
+        _ => Err(format!("usage: {PROBE_ARG} vst3|clap|vst2 <path>")),
     };
     let code = i32::from(result.is_err());
     println!("{PROBE_MARK}{}", serde_json::to_string(&result).unwrap_or_default());

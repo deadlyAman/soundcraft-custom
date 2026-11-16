@@ -60,6 +60,15 @@ pub fn file_found(path: impl AsRef<Path>) -> bool {
     crate::file_access::check_read(path).is_ok() && path.is_file()
 }
 
+/// When the file at `path` last changed, seconds since 1970; 0 when unknown or outside the read root.
+pub(crate) fn modified_secs(path: impl AsRef<Path>) -> u64 {
+    let path = path.as_ref();
+    if crate::file_access::check_read(path).is_err() {
+        return 0;
+    }
+    std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |t| t.as_secs())
+}
+
 /// The names in a folder the automation read root lets us see; empty when it can't be read.
 pub(crate) fn list_dir(dir: &Path) -> Vec<String> {
     if crate::file_access::check_read(dir).is_err() {
