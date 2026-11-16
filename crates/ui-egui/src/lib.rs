@@ -16,6 +16,7 @@ pub mod extra_windows;
 mod ffmpeg_setup;
 mod file_drop;
 pub mod fonts;
+pub mod glass;
 pub mod icons;
 pub mod menus;
 pub mod midi_editor;
@@ -485,6 +486,9 @@ pub struct SoundApp {
 
 /// How long after the last editor edit a plugin param still counts as held (Touch).
 const PLUGIN_RELEASE: std::time::Duration = std::time::Duration::from_millis(250);
+/// Plugin creation per frame while a session opens behind its progress window (the window still
+/// redraws a few times a second).
+const OPEN_LOAD_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Whether a plugin param moved in the editor is written this step. `since_edit` is the time since its last edit;
 /// a param only gets here once touched, so Write/Latch/TouchLatch keep writing it until stop.
@@ -989,7 +993,15 @@ impl SoundApp {
     /// Parameter edits made in plugin editors go into the session (one undo step per gesture).
     fn apply_editor_edits(&mut self) {
         let Some(p) = &self.player else { return };
-        for (t, slot, param, value) in p.idle() {
+        let edits = p.idle();
+        // A run of edits from one plugin goes in as one command: each command copies the session
+        // (for undo), and a freshly loaded plugin can report dozens of values at once.
+        let mut i = 0;
+        while i < edits.len() {
+            let (t, slot) = (edits[i].0, edits[i].1);
+            let end = edits[i..].iter().position(|e| (e.0, e.1) != (t, slot)).map_or(edits.len(), |n| i + n);
+            let run = &edits[i..end];
+            i = end;
             if slot == soundcraft_mix::INSTRUMENT_SLOT {
                 continue;
             }
@@ -1001,9 +1013,23 @@ impl SoundApp {
             if let (true, Ok(slot8)) = (self.is_playing(), u8::try_from(slot))
                 && self.engine.session().track(t).is_some_and(|tr| plugin_write_due(tr.mixer.automation_mode, std::time::Duration::ZERO))
             {
-                self.plugin_touched.insert((t, slot8, param.clone()), (now, value));
+                for (_, _, param, value) in run {
+                    self.plugin_touched.insert((t, slot8, param.clone()), (now, *value));
+                }
             }
-            let _ = self.engine.execute_merged("mix.insert_param", &json!({"track": t.0, "slot": slot, "param": param, "value": value}), &key);
+            let one = |param: &str, value: f32| json!({"track": t.0, "slot": slot, "param": param, "value": value});
+            if let [(_, _, param, value)] = run {
+                let _ = self.engine.execute_merged("mix.insert_param", &one(param, *value), &key);
+                continue;
+            }
+            // The last value of a parameter wins, as when applied one by one.
+            let params: serde_json::Map<String, Value> = run.iter().map(|(_, _, p, v)| (p.clone(), json!(v))).collect();
+            if self.engine.execute_merged("mix.insert_params", &json!({"track": t.0, "slot": slot, "params": params}), &key).is_err() {
+                // One unknown parameter fails the whole batch: apply the rest one by one.
+                for (_, _, param, value) in run {
+                    let _ = self.engine.execute_merged("mix.insert_param", &one(param, *value), &key);
+                }
+            }
         }
         let actions = p.take_header_actions();
         for (t, slot, action) in actions {
@@ -1798,11 +1824,14 @@ impl SoundApp {
         if self.engine.revision != self.last_rev {
             self.last_rev = self.engine.revision;
             if let Some(p) = &self.player {
-                p.update_session(self.engine.session_arc());
+                // Plugins loading behind the open window report their values (an edit, so a new
+                // revision) on most frames: those frames load plugins at the open window's pace too.
+                p.update_session_for(self.engine.session_arc(), load_budget(self.opening.is_some()));
             }
         } else if let Some(p) = &self.player {
             // The rest of a big session's plugins, a few per frame.
-            p.continue_loading();
+            // Behind the open progress window, frames can be slower: more plugins per frame.
+            p.continue_loading_for(load_budget(self.opening.is_some()));
         }
         if self.player.as_ref().is_some_and(|p| p.plugins_loading().is_some()) {
             ctx.request_repaint();
@@ -1874,6 +1903,7 @@ impl SoundApp {
     /// Lay out the whole window.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        glass::begin_frame(&ctx, self.ui.preferences.liquid_glass);
         // The integration creates this Ui before logic resolves the current frame's palette.
         ui.set_style(ctx.global_style());
         if !self.fonts_ready {
@@ -1915,6 +1945,7 @@ impl SoundApp {
         score_editor::show(self, &ctx);
         palette::show(self, &ctx);
         dialogs::show(self, &ctx);
+        glass::end_frame(&ctx);
         // Here, not in logic(): a covered or minimized window runs only logic(), with no vsync to pace it.
         if self.meters_live() {
             let hz = if self.ui.window == MainWindow::Mix { 60 } else { 30 };
@@ -2078,7 +2109,6 @@ mod tests {
         assert!(flags.contains("edit_view.comments"));
         assert!(!flags.contains("edit_view.io"));
     }
-
 
     #[test]
     fn hover_hints_default_on_and_load_from_older_ui_files() {
@@ -2400,4 +2430,8 @@ fn sidechain_menu(session: &soundcraft_model::Session, ins: &soundcraft_model::I
     }
     let label = current.and_then(|b| session.bus(b)).map_or_else(|| "None".to_string(), |b| b.name.clone());
     soundcraft_dsp::SidechainMenu { current: current.map(|b| b.0), label, choices }
+}
+
+fn load_budget(opening: bool) -> std::time::Duration {
+    if opening { OPEN_LOAD_BUDGET } else { soundcraft_playback::LOAD_BUDGET }
 }

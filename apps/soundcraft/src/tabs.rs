@@ -646,7 +646,7 @@ mod tests {
         t.apply(&ctx, TabAction::Close(0));
         assert_eq!(t.tabs.len(), 3, "still open: the question is up");
         assert_eq!(t.active, 0, "and its tab is shown");
-        if let Some(Tab::Session(a)) = t.tabs.get(0) {
+        if let Some(Tab::Session(a)) = t.tabs.first() {
             assert_eq!(a.dialogs.open_name(), Some("save_changes"));
         }
         // Answering "don't save" queues the close.

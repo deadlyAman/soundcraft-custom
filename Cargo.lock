@@ -1222,14 +1222,13 @@ dependencies = [
 [[package]]
 name = "egui-wgpu"
 version = "0.36.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5cef1f6d1bba40b09a4d0d62cb822b81030922cfbf65c5373398c3a3caafc5bd"
 dependencies = [
  "ahash",
  "bytemuck",
  "document-features",
  "egui",
  "epaint",
+ "liquid-rust",
  "log",
  "profiling",
  "thiserror 2.0.21",
@@ -1815,6 +1814,15 @@ dependencies = [
  "khronos_api",
  "log",
  "xml-rs",
+]
+
+[[package]]
+name = "glam"
+version = "0.34.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "627003914c6057c9c8f0832ee4f870b5a4f599d0cfa83f4072675114860cd0ff"
+dependencies = [
+ "bytemuck",
 ]
 
 [[package]]
@@ -2521,6 +2529,18 @@ name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+
+[[package]]
+name = "liquid-rust"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68ec1a5666e51fe00f10ec48e78745a33c44d13f499b4612463c8899c35ea724"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "slotmap",
+ "wgpu",
+]
 
 [[package]]
 name = "litemap"
@@ -4238,7 +4258,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft"
-version = "0.15.1-custom.16"
+version = "0.15.1-custom.17"
 dependencies = [
  "eframe",
  "egui",
@@ -4257,7 +4277,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-asio"
-version = "0.15.1-custom.16"
+version = "0.15.1-custom.17"
 dependencies = [
  "log",
  "windows-sys 0.61.2",
@@ -4265,7 +4285,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-au-host"
-version = "0.15.1-custom.16"
+version = "0.15.1-custom.17"
 dependencies = [
  "log",
  "serde",
@@ -4275,7 +4295,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-audio-io"
-version = "0.15.1-custom.16"
+version = "0.15.1-custom.17"
 dependencies = [
  "log",
  "proptest",
@@ -4287,7 +4307,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-automation"
-version = "0.15.1-custom.16"
+version = "0.15.1-custom.17"
 dependencies = [
  "log",
  "serde_json",
@@ -4297,7 +4317,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-clap-host"
-version = "0.15.1-custom.16"
+version = "0.15.1-custom.17"
 dependencies = [
  "clap-sys",
  "libloading",
@@ -4311,7 +4331,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-cli"
-version = "0.15.1-custom.16"
+version = "0.15.1-custom.17"
 dependencies = [
  "serde_json",
  "soundcraft-audio-io",
@@ -4322,7 +4342,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-dsp"
-version = "0.15.1-custom.16"
+version = "0.15.1-custom.17"
 dependencies = [
  "log",
  "proptest",
@@ -4333,7 +4353,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-editor-scale"
-version = "0.15.1-custom.16"
+version = "0.15.1-custom.17"
 dependencies = [
  "log",
  "soundcraft-dsp",
@@ -4342,7 +4362,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-engine"
-version = "0.15.1-custom.16"
+version = "0.15.1-custom.17"
 dependencies = [
  "craft-docpath",
  "log",
@@ -4366,7 +4386,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-midi"
-version = "0.15.1-custom.16"
+version = "0.15.1-custom.17"
 dependencies = [
  "proptest",
  "serde",
@@ -4376,7 +4396,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-mix"
-version = "0.15.1-custom.16"
+version = "0.15.1-custom.17"
 dependencies = [
  "log",
  "rayon",
@@ -4393,7 +4413,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-model"
-version = "0.15.1-custom.16"
+version = "0.15.1-custom.17"
 dependencies = [
  "proptest",
  "serde",
@@ -4406,7 +4426,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-playback"
-version = "0.15.1-custom.16"
+version = "0.15.1-custom.17"
 dependencies = [
  "cpal",
  "log",
@@ -4422,7 +4442,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-shifter-vst3"
-version = "0.15.1-custom.16"
+version = "0.15.1-custom.17"
 dependencies = [
  "image",
  "soundcraft-dsp",
@@ -4433,7 +4453,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-time"
-version = "0.15.1-custom.16"
+version = "0.15.1-custom.17"
 dependencies = [
  "proptest",
  "serde",
@@ -4443,10 +4463,11 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-ui-egui"
-version = "0.15.1-custom.16"
+version = "0.15.1-custom.17"
 dependencies = [
  "craft-ui",
  "egui",
+ "egui-wgpu",
  "egui_kittest",
  "image",
  "log",
@@ -4471,7 +4492,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-video"
-version = "0.15.1-custom.16"
+version = "0.15.1-custom.17"
 dependencies = [
  "image",
  "proptest",
@@ -4482,7 +4503,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-vst2-host"
-version = "0.15.1-custom.16"
+version = "0.15.1-custom.17"
 dependencies = [
  "libloading",
  "log",
@@ -4494,7 +4515,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-vst3-host"
-version = "0.15.1-custom.16"
+version = "0.15.1-custom.17"
 dependencies = [
  "libloading",
  "log",
@@ -4511,7 +4532,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-web"
-version = "0.15.1-custom.16"
+version = "0.15.1-custom.17"
 dependencies = [
  "eframe",
  "egui",
@@ -6489,7 +6510,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.15.1-custom.16"
+version = "0.15.1-custom.17"
 dependencies = [
  "serde_json",
 ]

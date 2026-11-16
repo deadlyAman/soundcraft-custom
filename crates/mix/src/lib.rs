@@ -110,6 +110,16 @@ pub struct PreparedInstance {
 /// Every third-party plugin slot (inserts and instruments) of a session, with the channel count
 /// [`MixEngine::sync`] prepares it for. Inactive and master tracks are included (they have strips).
 pub fn instance_specs(s: &Session) -> Vec<InstanceSpec> {
+    let mut out = instance_slots(s);
+    for spec in &mut out {
+        spec.state = slot_state(s, spec.track, spec.slot);
+    }
+    out
+}
+
+/// [`instance_specs`] without their states (`state` is `None`): cheap, for finding which slots
+/// still need an instance; [`slot_state`] decodes a state when its instance is made.
+pub fn instance_slots(s: &Session) -> Vec<InstanceSpec> {
     let main_ch = main_channels(s);
     let mut out = Vec::new();
     for t in &s.tracks {
@@ -118,16 +128,24 @@ pub fn instance_specs(s: &Session) -> Vec<InstanceSpec> {
             if let Some(ins) = ins
                 && is_third_party(&ins.plugin)
             {
-                out.push(InstanceSpec { track: t.id, slot: i, id: ins.plugin.clone(), ch, state: ins.state_bytes() });
+                out.push(InstanceSpec { track: t.id, slot: i, id: ins.plugin.clone(), ch, state: None });
             }
         }
         if let Some(ins) = &t.instrument
             && is_third_party(&ins.plugin)
         {
-            out.push(InstanceSpec { track: t.id, slot: INSTRUMENT_SLOT, id: ins.plugin.clone(), ch: ch.max(2), state: ins.state_bytes() });
+            out.push(InstanceSpec { track: t.id, slot: INSTRUMENT_SLOT, id: ins.plugin.clone(), ch: ch.max(2), state: None });
         }
     }
     out
+}
+
+/// The decoded stored state of the plugin in `slot` (an insert index or [`INSTRUMENT_SLOT`]) of
+/// `track`.
+pub fn slot_state(s: &Session, track: TrackId, slot: usize) -> Option<Vec<u8>> {
+    let t = s.tracks.iter().find(|t| t.id == track)?;
+    let ins = if slot == INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() };
+    ins?.state_bytes()
 }
 
 /// A plugin made by [`create_instance`].
@@ -3347,6 +3365,11 @@ mod tests {
         ins.set_state_bytes(b"stored");
         s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
         assert_eq!(instance_specs(&s)[0].state.as_deref(), Some(&b"stored"[..]));
+        // The cheap listing is the same without the states; each state decodes on its own.
+        let slots = instance_slots(&s);
+        assert_eq!(slots, instance_specs(&s).into_iter().map(|x| InstanceSpec { state: None, ..x }).collect::<Vec<_>>());
+        assert_eq!(slot_state(&s, t, 0).as_deref(), Some(&b"stored"[..]));
+        assert_eq!(slot_state(&s, t, 1), None);
         let mut eng = MixEngine::new(48_000.0, 512);
         eng.set_external_instances(true);
         let sets = Arc::new(std::sync::atomic::AtomicUsize::new(0));

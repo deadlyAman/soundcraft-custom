@@ -750,6 +750,16 @@ pub fn mono(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
 }
 
+/// The opaque floating layer (windows, menus, popups) of the active palette, after Apple's two-layer
+/// model: a hairline rim light and a deeper shadow. Content keeps its flat surfaces.
+pub(crate) fn floating_layer(v: &mut egui::Visuals) {
+    let light = !v.dark_mode;
+    v.window_fill = Tokens::current().panel_bg2;
+    v.window_stroke = egui::Stroke::new(1.0, if light { Color32::from_black_alpha(48) } else { Color32::from_white_alpha(44) });
+    v.window_shadow = egui::Shadow { offset: [0, 10], blur: 28, spread: 0, color: Color32::from_black_alpha(if light { 60 } else { 120 }) };
+    v.popup_shadow = egui::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(if light { 50 } else { 100 }) };
+}
+
 /// Make `light` (or dark) the active palette and apply its visuals. Call only when it changes.
 pub fn apply(ctx: &egui::Context, light: bool) {
     apply_palette(ctx, if light { Palette::Light } else { Palette::Dark });
@@ -776,14 +786,9 @@ pub fn apply_palette(ctx: &egui::Context, palette: Palette) {
     v.widgets.hovered.weak_bg_fill = t.button_hi;
     v.widgets.noninteractive.fg_stroke.color = t.text;
     v.widgets.inactive.fg_stroke.color = t.text;
-    // The floating layer only (windows, menus, popups), after Apple's two-layer model: a hairline rim
-    // light, a deeper shadow and rounder corners. Content keeps its flat surfaces.
-    // shortcut: no translucency, egui cannot blur the backdrop and an unblurred see-through fill ghosts the UI behind it; add glass fill if egui gains blur.
-    let light = palette_is_light(palette);
-    v.window_fill = t.panel_bg2;
-    v.window_stroke = egui::Stroke::new(1.0, if light { Color32::from_black_alpha(48) } else { Color32::from_white_alpha(44) });
-    v.window_shadow = egui::Shadow { offset: [0, 10], blur: 28, spread: 0, color: Color32::from_black_alpha(if light { 60 } else { 120 }) };
-    v.popup_shadow = egui::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(if light { 50 } else { 100 }) };
+    floating_layer(&mut v);
+    // Liquid Glass (see `crate::glass`) makes the floating layer see-through while it is on.
+    crate::glass::style(&mut v);
     v.window_corner_radius = egui::CornerRadius::same(12);
     v.menu_corner_radius = egui::CornerRadius::same(10);
     // Keep receiving native OS appearance changes even when our palette is manual. On macOS,

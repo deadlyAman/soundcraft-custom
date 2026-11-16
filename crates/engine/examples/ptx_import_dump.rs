@@ -5,10 +5,30 @@
 use soundcraft_engine::plugin_scan::{CACHE_FILE, PluginCache};
 use soundcraft_engine::{Engine, ptx};
 
+/// `RUST_LOG` set: info records go to standard error, with the time since start.
+struct Stderr(std::time::Instant);
+impl log::Log for Stderr {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Info
+    }
+    fn log(&self, r: &log::Record) {
+        if self.enabled(r.metadata()) {
+            eprintln!("[{:>7} ms] {}", self.0.elapsed().as_millis(), r.args());
+        }
+    }
+    fn flush(&self) {}
+}
+
 fn main() {
+    if std::env::var_os("RUST_LOG").is_some() {
+        let _ = log::set_logger(Box::leak(Box::new(Stderr(std::time::Instant::now()))));
+        log::set_max_level(log::LevelFilter::Info);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (Some(file), Some(want)) = (args.first(), args.get(1)) else { return eprintln!("usage: <file.ptx> <track text>") };
-    let dir = std::path::PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join("SoundCraft");
+    // `SOUNDCRAFT_CONFIG_DIR` (as the app) points at another settings directory.
+    let dir = std::env::var_os("SOUNDCRAFT_CONFIG_DIR")
+        .map_or_else(|| std::path::PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join("SoundCraft"), std::path::PathBuf::from);
     // `SC_PROBE_EXE=<soundcraft.exe>`: plugin settings checks in child processes, as the app does (cached in the app's plugin-defaults.json).
     if let Some(exe) = std::env::var_os("SC_PROBE_EXE") {
         soundcraft_engine::ptx_settings::set_probe_exe(exe.into());
@@ -18,9 +38,13 @@ fn main() {
         c.apply_to_hosts();
     }
     let mut e = Engine::new(Default::default());
+    let began = std::time::Instant::now();
     let missing = ptx::open_ptx(&mut e, file).expect("import");
+    log::info!("open_ptx {} ms", began.elapsed().as_millis());
     println!("missing files: {}", missing.len());
-    for m in e.messages.iter().filter(|m| m.contains("Pro Tools")) { println!("{m} rate {}", e.session().sample_rate.hz()); }
+    for m in e.messages.iter().filter(|m| m.contains("Pro Tools")) {
+        println!("{m} rate {}", e.session().sample_rate.hz());
+    }
     let s = e.session();
     // `--mix`: each track's pan and inserts, then the plugins that were missing.
     if want == "--mix" {
@@ -29,7 +53,8 @@ fn main() {
             println!("{:<28} pan {:?} inserts {ins:?}", t.name, t.mixer.pan);
         }
         for m in &e.missing_plugins {
-            let on: Vec<String> = m.targets.iter().filter_map(|(id, slot)| s.tracks.iter().find(|t| t.id == *id).map(|t| format!("{}@{slot:?}", t.name))).collect();
+            let on: Vec<String> =
+                m.targets.iter().filter_map(|(id, slot)| s.tracks.iter().find(|t| t.id == *id).map(|t| format!("{}@{slot:?}", t.name))).collect();
             println!("missing plugin {} x{} {on:?}", m.name, m.targets.len());
         }
         return;
@@ -85,7 +110,16 @@ fn main() {
                 let frames = c.source().and_then(|id| s.source(id)).map_or(0, |x| x.frames);
                 let end = c.source_offset() + c.length;
                 if frames > 0 && end as u64 >= frames {
-                    println!("{:<28} {:>9}..{:>9} plays {:>7} of {:>7} from {:>7} {}", t.name, c.start, c.start + c.length, c.length, frames, c.source_offset(), c.name);
+                    println!(
+                        "{:<28} {:>9}..{:>9} plays {:>7} of {:>7} from {:>7} {}",
+                        t.name,
+                        c.start,
+                        c.start + c.length,
+                        c.length,
+                        frames,
+                        c.source_offset(),
+                        c.name
+                    );
                 }
             }
         }

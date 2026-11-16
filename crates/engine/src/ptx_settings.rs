@@ -48,9 +48,12 @@ pub fn set_probe_exe(exe: PathBuf) {
 /// The settings to give `id` for the plugin data of a Pro Tools chunk, or `None` (defaults).
 /// `templates` holds each plugin's fresh state, made on first use.
 pub fn convert(id: &str, data: &[u8], templates: &mut HashMap<String, Option<Vec<u8>>>) -> Option<Vec<u8>> {
+    if !takes_converted(id, data) {
+        return None;
+    }
+    let data = juce_state(data).unwrap_or(data);
     let template = templates.entry(id.to_string()).or_insert_with(|| fresh_state(id));
     let template = template.as_deref()?;
-    let data = juce_state(data).unwrap_or(data);
     if data.starts_with(b"<PresetChunkXMLTree") {
         return waves_state(template, data);
     }
@@ -71,6 +74,14 @@ pub fn convert(id: &str, data: &[u8], templates: &mut HashMap<String, Option<Vec
         return state_loads_in_child(id, &state).then_some(state);
     }
     None
+}
+
+/// Whether [`convert`] can make settings for `id` from the Pro Tools chunk `data` at all: Waves'
+/// preset XML goes into any format's fresh state, everything else only into a VST3 one (a
+/// SoundCraft VST3 container). Otherwise no fresh state is needed: its child process (slow,
+/// and for a VST2 one that the child cannot find, a timeout) is skipped.
+pub fn takes_converted(id: &str, data: &[u8]) -> bool {
+    id.starts_with("vst3:") || juce_state(data).unwrap_or(data).starts_with(b"<PresetChunkXMLTree")
 }
 
 /// JUCE plugins (Auto-Tune Pro) save their chunk under a second Pro Tools-style 56-byte header
@@ -454,7 +465,9 @@ fn plugin_version(id: &str) -> String {
 /// Runs `f` on the saved results (read from disk on first use).
 fn with_disk<T>(f: impl FnOnce(&mut ProbeCache) -> T) -> T {
     let mut g = DISK.lock().unwrap_or_else(PoisonError::into_inner);
-    let c = g.get_or_insert_with(|| PROBE_CACHE.get().and_then(|p| crate::io::read_file(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default());
+    let c = g.get_or_insert_with(|| {
+        PROBE_CACHE.get().and_then(|p| crate::io::read_file(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    });
     f(c)
 }
 
@@ -571,11 +584,7 @@ fn state_loads_in_child(id: &str, state: &[u8]) -> bool {
     let ok = PROBE_EXE.get().is_some_and(|exe| {
         let vst3: Vec<_> = soundcraft_vst3_host::cached().unwrap_or_default().into_iter().filter(|d| d.id == id).collect();
         crate::io::import_note(&format!("Checking plugin settings: {}", vst3.first().map_or(id, |d| d.name.as_str())));
-        let job = StateJob {
-            id: id.to_string(),
-            vst3,
-            state: soundcraft_model::b64::encode(state),
-        };
+        let job = StateJob { id: id.to_string(), vst3, state: soundcraft_model::b64::encode(state) };
         // The job goes on the child's standard input: no file to write or clean up.
         let ran =
             serde_json::to_vec(&job).ok().map(|j| crate::plugin_scan::run_child(exe, &[STATE_PROBE_ARG.as_ref()], Some(j), STATE_PROBE_TIMEOUT));

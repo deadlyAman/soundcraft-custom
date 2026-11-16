@@ -1,10 +1,11 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*", "xtask"]
+exclude = ["vendor/egui-wgpu"]
 default-members = ["crates/*", "apps/*", "xtask"]
 
 [workspace.package]
-version = "0.15.1-custom.16"
+version = "0.15.1-custom.17"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.90"
@@ -85,3 +86,7 @@ inherits = "release"
 lto = "off"
 codegen-units = 64
 incremental = true
+
+# SoundCraft: egui-wgpu with a Liquid Glass path (vendor/egui-wgpu/src/glass.rs). Keep in step with eframe.
+[patch.crates-io]
+egui-wgpu = { path = "vendor/egui-wgpu" }

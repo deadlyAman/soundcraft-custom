@@ -16,10 +16,10 @@ mod control_server;
 #[cfg(any(target_os = "windows", test))]
 mod graphics;
 mod logging;
-mod tabs;
-mod web;
 #[cfg(target_os = "macos")]
 mod native_menu;
+mod tabs;
+mod web;
 
 use soundcraft_engine::Engine;
 use soundcraft_ui_egui::data_dirs::DataDirs;
@@ -356,6 +356,9 @@ fn main() -> eframe::Result {
     }
     let demo = args.iter().any(|a| a == "--demo" || a == "--sample");
     let no_audio = args.iter().any(|a| a == "--no-audio");
+    // `--silent-player` (with `--no-audio`): a player with no device (a silent clock), so plugins
+    // are created and run as with a device, for timing and tests without sound.
+    let silent_player = args.iter().any(|a| a == "--silent-player");
     let control_port: Option<u16> = args
         .iter()
         .position(|a| a == "--control")
@@ -410,8 +413,13 @@ fn main() -> eframe::Result {
         "SoundCraft",
         options,
         Box::new(move |cc| {
-            let player =
-                if no_audio { None } else { Some(soundcraft_playback::Player::with_config(Arc::new(engine.session().clone()), &prefs.audio)) };
+            let player = if no_audio && silent_player {
+                Some(soundcraft_playback::Player::silent(Arc::new(engine.session().clone())))
+            } else if no_audio {
+                None
+            } else {
+                Some(soundcraft_playback::Player::with_config(Arc::new(engine.session().clone()), &prefs.audio))
+            };
             let mut app = SoundApp::new(engine, player, services(cc.egui_ctx.clone()));
             configure(&mut app, dirs.as_ref());
             app.leftovers = app.autosave_dir.as_deref().map(soundcraft_engine::autosave::leftovers).unwrap_or_default();
@@ -458,7 +466,10 @@ fn main() -> eframe::Result {
                     app
                 })
             };
-            let web_data = config_dir().filter(|_| prefs_enabled()).map(|d| d.join("WebView2")).or_else(|| Some(std::env::temp_dir().join("SoundCraft-WebView2")));
+            let web_data = config_dir()
+                .filter(|_| prefs_enabled())
+                .map(|d| d.join("WebView2"))
+                .or_else(|| Some(std::env::temp_dir().join("SoundCraft-WebView2")));
             let mut tabs = tabs::Tabs::new(app, make, web_data);
             for f in extra_sessions {
                 let mut tab = tabs.new_session(&cc.egui_ctx);

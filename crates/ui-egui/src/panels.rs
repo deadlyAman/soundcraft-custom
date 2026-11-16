@@ -485,6 +485,8 @@ fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         let mut open = true;
         let shown = egui::Window::new(format!("{tname} · {place} · {}", info.name))
             .id(egui::Id::new(("plugin", tid.0, slot)))
+            // Plugin windows stay opaque, without Liquid Glass.
+            .frame(crate::glass::opaque_window(&ctx.global_style()))
             .open(&mut open)
             .default_width(340.0)
             .default_pos(egui::pos2(ctx.content_rect().width() - 380.0, 120.0))

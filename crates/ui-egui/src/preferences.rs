@@ -26,6 +26,8 @@ pub struct Prefs {
     pub edit_views: Option<Vec<String>>,
     /// Show a short description when the pointer rests on an Appearance option.
     pub hover_hints: bool,
+    /// Liquid Glass behind menus and floating windows; off, they are opaque and the glass costs nothing.
+    pub liquid_glass: bool,
     /// The SoundCraft data folder (see [`crate::data_dirs`]); empty means `Documents/Soundcraft`.
     pub data_root: String,
     #[serde(skip)]
@@ -46,6 +48,7 @@ impl Default for Prefs {
             bounce_folder: DEFAULT_BOUNCE_FOLDER.into(),
             edit_views: None,
             hover_hints: true,
+            liquid_glass: true,
             data_root: String::new(),
             root_edit: String::new(),
             root_status: String::new(),
@@ -143,7 +146,12 @@ pub struct ProjectDefaults {
 
 impl ProjectDefaults {
     pub fn from_prefs(p: &Prefs) -> Self {
-        ProjectDefaults { dir: p.projects_dir(), templates: p.templates_dir(), subfolder: p.project_subfolder, bounce_folder: p.bounce_folder().into() }
+        ProjectDefaults {
+            dir: p.projects_dir(),
+            templates: p.templates_dir(),
+            subfolder: p.project_subfolder,
+            bounce_folder: p.bounce_folder().into(),
+        }
     }
 }
 
@@ -371,7 +379,10 @@ fn page(app: &mut SoundApp, ui: &mut egui::Ui) {
                     }
                 });
             });
-            note(ui, "Recordings are WAV files. 32-bit float keeps every level above full scale; 16 and 24-bit are smaller but clip above full scale.");
+            note(
+                ui,
+                "Recordings are WAV files. 32-bit float keeps every level above full scale; 16 and 24-bit are smaller but clip above full scale.",
+            );
             ui.horizontal(|ui| {
                 use soundcraft_engine::device_rate::RatePolicy;
                 let label = |p: RatePolicy| match p {
@@ -415,6 +426,9 @@ fn page(app: &mut SoundApp, ui: &mut egui::Ui) {
                 ui.label("Hover descriptions");
                 crate::widgets::checkbox(ui, &mut app.ui.preferences.hover_hints, "Show what each option does");
                 ui.end_row();
+                ui.label("Liquid Glass");
+                crate::widgets::checkbox(ui, &mut app.ui.preferences.liquid_glass, "Blurred glass menus and windows (turn off for best performance)");
+                ui.end_row();
             });
             open_button(app, ui, "More in Appearance…", "window.ui_customization");
         }
@@ -436,7 +450,11 @@ fn plugins_page(app: &mut SoundApp, ui: &mut egui::Ui) {
     ui.add_space(6.0);
     let idle = !s.scanning() && s.can_scan();
     ui.horizontal(|ui| {
-        if ui.add_enabled(idle, egui::Button::new("Scan Plugins")).on_hover_text("Load every plugin file and keep the list for later launches").clicked() {
+        if ui
+            .add_enabled(idle, egui::Button::new("Scan Plugins"))
+            .on_hover_text("Load every plugin file and keep the list for later launches")
+            .clicked()
+        {
             s.start_scan(true);
         }
         if ui
@@ -518,5 +536,12 @@ mod tests {
         assert_eq!(p.projects_dir(), platform_projects_dir());
         let blank = Prefs { default_projects_dir: " ".into(), ..Prefs::default() };
         assert_eq!(blank.projects_dir(), platform_projects_dir());
+    }
+
+    #[test]
+    fn liquid_glass_is_on_by_default() {
+        assert!(Prefs::default().liquid_glass);
+        let older: Prefs = serde_json::from_value(json!({"hover_hints": false, "reduce_transparency": true})).unwrap();
+        assert!(older.liquid_glass);
     }
 }

@@ -221,6 +221,9 @@ struct AudioState {
     /// Stereo fold-down gains per main channel (used when the device has fewer channels).
     fold: [(f32, f32); MAX_CHANNELS],
     pending_len: usize,
+    /// Frames of silence rendered while stopped (reset by playback, recording, sound or any session
+    /// change): after a few seconds a stopped engine with nothing live stops rendering plugins.
+    idle_frames: usize,
     read: f64,
     /// The last frame of the block before `pending`, per main channel. Resampling reads one
     /// frame behind: position `read` blends frame `read` and `read + 1` of `last` followed by
@@ -279,6 +282,7 @@ impl AudioState {
             looped: None,
             pending: vec![vec![0.0; BLOCK]; nch],
             pending_len: 0,
+            idle_frames: 0,
             read: 0.0,
             last: [0.0; MAX_CHANNELS],
             device_rate,
@@ -312,6 +316,7 @@ impl AudioState {
                 Cmd::Recording(r) => self.recording = r,
                 Cmd::Session(s, instances) => {
                     changed = true;
+                    self.idle_frames = 0;
                     if (s.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5 {
                         let mut old = std::mem::replace(&mut self.mix, new_engine(s.sample_rate.as_f64() as f32));
                         let _ = self.garbage.send(old.drain_plugins());
@@ -331,6 +336,7 @@ impl AudioState {
                     }
                 }
                 Cmd::Adopt(instances) => {
+                    self.idle_frames = 0;
                     changed = true;
                     self.mix.adopt(instances);
                 }
@@ -349,7 +355,9 @@ impl AudioState {
                 Cmd::Stop => {
                     let (blocks, late, worst) = std::mem::take(&mut self.timing);
                     if late > 0 {
-                        log::warn!("audio dropouts: {late} of {blocks} blocks took longer than the buffer (longest {worst:.1} ms); a larger buffer or a lighter session avoids them");
+                        log::warn!(
+                            "audio dropouts: {late} of {blocks} blocks took longer than the buffer (longest {worst:.1} ms); a larger buffer or a lighter session avoids them"
+                        );
                     }
                     self.playing = false;
                     self.end = None;
@@ -418,9 +426,28 @@ impl AudioState {
             }
             ring.pop_into(&mut self.mix.input, n, self.session.sample_rate.hz());
         }
+        if self.playing || self.recording {
+            self.idle_frames = 0;
+        } else if self.idle_frames >= self.session.sample_rate.hz() as usize * IDLE_TAIL_SECS
+            && self.input.is_none()
+            && !self.session.tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm)
+        {
+            // Stopped and silent for seconds, nothing live: a big session's hundreds of plugins
+            // would otherwise process silence every block (a busy audio thread, a stalled machine).
+            // Hiss and self-oscillation are not silence, so they keep rendering.
+            for c in &mut self.pending {
+                c.iter_mut().for_each(|x| *x = 0.0);
+            }
+            self.pending_len = n;
+            return;
+        }
         self.mix.monitor_only = !self.playing;
         self.mix.recording = self.recording;
         self.mix.render(&self.session, self.pos, n, &mut self.pending);
+        if !self.playing && !self.recording {
+            let loud = self.pending.iter().any(|c| c.iter().take(n).any(|x| x.abs() > SILENCE));
+            self.idle_frames = if loud { 0 } else { self.idle_frames.saturating_add(n) };
+        }
         self.dirty = true;
         self.send_garbage();
         self.pending_len = n;
@@ -669,6 +696,8 @@ impl Core {
 struct Side {
     /// What was last created for each slot: (plugin id, channels, created ok).
     shadow: HashMap<(TrackId, usize), (String, usize, bool)>,
+    /// A slot to create before the others on the next [`Side::prepare_within`].
+    first: Option<(TrackId, usize)>,
     /// Session sample rate the instances were prepared for.
     rate: f32,
     /// Editor handles of the live instances.
@@ -686,10 +715,32 @@ struct Side {
     pending: Option<Arc<Session>>,
     /// Plugins of the session that exist / that it needs, and the one created last.
     loading: (usize, usize, String),
+    /// The last session sent, for creating slots on demand once its batches are done.
+    last: Option<Arc<Session>>,
+    /// Name of the session whose heavy plugins (see [`is_heavy`]) may be created now: set when it is
+    /// played or saved. Until then a big session leaves them out, so opening it neither fills memory
+    /// nor starves the UI; an editor opened for one creates just that one.
+    heavy_for: Option<String>,
 }
 
+/// Plugins whose instances are so costly (Auto-Tune Pro: 25-50 MB and a message-timer flood each)
+/// that a session with many leaves them uncreated until needed.
+fn is_heavy(id: &str) -> bool {
+    let Some(hex) = id.strip_prefix("vst3:") else { return false };
+    let bytes: Vec<u8> = (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()).collect();
+    String::from_utf8_lossy(&bytes).contains("o-Tune")
+}
+
+/// A session with at least this many heavy plugin slots defers them.
+const HEAVY_DEFER_MIN: usize = 8;
+
+/// Seconds of silence after which a stopped engine stops rendering plugins.
+const IDLE_TAIL_SECS: usize = 5;
+/// Peak below which rendered output counts as silence (about -100 dBFS).
+const SILENCE: f32 = 1e-5;
+
 /// How long one UI frame may spend creating plugins while a session loads.
-const LOAD_BUDGET: std::time::Duration = std::time::Duration::from_millis(30);
+pub const LOAD_BUDGET: std::time::Duration = std::time::Duration::from_millis(30);
 
 /// Plugin loading progress for the UI: how many of the session's third-party plugins exist.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -712,6 +763,7 @@ impl Side {
     fn new(rate: f32, garbage: Receiver<Vec<Box<dyn Plugin>>>) -> Side {
         Side {
             shadow: HashMap::new(),
+            first: None,
             rate,
             editors: HashMap::new(),
             states: BTreeMap::new(),
@@ -721,6 +773,8 @@ impl Side {
             old_sessions: None,
             pending: None,
             loading: (0, 0, String::new()),
+            last: None,
+            heavy_for: None,
         }
     }
 
@@ -1199,7 +1253,11 @@ impl Player {
             fault: Arc::default(),
             tx,
             side,
-            core: std::rc::Rc::new(Core { link: Hub::new(AudioState::new(_rx, Arc::clone(&shared), Arc::clone(&session), 48_000.0, _gtx), Arc::new(Fault::default()), 2).1, next_id: 1.into(), _stream: None }),
+            core: std::rc::Rc::new(Core {
+                link: Hub::new(AudioState::new(_rx, Arc::clone(&shared), Arc::clone(&session), 48_000.0, _gtx), Arc::new(Fault::default()), 2).1,
+                next_id: 1.into(),
+                _stream: None,
+            }),
             slot: 0,
             input_tap: None,
             offset: 0,
@@ -1331,19 +1389,53 @@ impl Player {
     /// follows from [`Player::continue_loading`], called each frame while
     /// [`Player::plugins_loading`] says so.
     pub fn update_session(&self, s: Arc<Session>) {
+        self.update_session_for(s, LOAD_BUDGET);
+    }
+
+    /// [`Player::update_session`] with about `budget` of plugin creation now (at least one plugin).
+    pub fn update_session_for(&self, s: Arc<Session>, budget: std::time::Duration) {
         let mut side = self.side();
-        let (instances, more) = side.prepare_within(&s, Some(LOAD_BUDGET), &mut soundcraft_mix::create_instance);
+        let (instances, more) = side.prepare_within(&s, Some(budget), &mut soundcraft_mix::create_instance);
         side.pending = more.then(|| Arc::clone(&s));
+        side.last = Some(Arc::clone(&s));
         drop(side);
         let _ = self.tx.send(Cmd::Session(s, instances));
     }
 
     /// Creates the next batch of the session's plugins and hands it to the audio thread. UI thread.
     pub fn continue_loading(&self) {
+        self.continue_loading_for(LOAD_BUDGET);
+    }
+
+    /// [`Player::continue_loading`] with about `budget` of plugin creation (at least one plugin):
+    /// a longer one while a session is opening behind its progress window, where every frame's
+    /// own work would otherwise outweigh the few plugins made per frame.
+    pub fn continue_loading_for(&self, budget: std::time::Duration) {
         let mut side = self.side();
         let Some(s) = side.pending.take() else { return };
-        let (instances, more) = side.prepare_within(&s, Some(LOAD_BUDGET), &mut soundcraft_mix::create_instance);
+        let (instances, more) = side.prepare_within(&s, Some(budget), &mut soundcraft_mix::create_instance);
         side.pending = more.then_some(s);
+        drop(side);
+        if !instances.is_empty() {
+            let _ = self.tx.send(Cmd::Adopt(instances));
+        }
+    }
+
+    /// Creates the plugin of `(track, slot)` now if the last session still lacks it (its editor is
+    /// about to open while the rest are still loading). UI thread.
+    pub fn load_slot_now(&self, track: TrackId, slot: usize) {
+        let s = {
+            let mut side = self.side();
+            if side.shadow.contains_key(&(track, slot)) {
+                return;
+            }
+            let Some(s) = side.pending.clone().or_else(|| side.last.clone()) else { return };
+            side.first = Some((track, slot));
+            s
+        };
+        let mut side = self.side();
+        let (instances, more) = side.prepare_within(&s, Some(std::time::Duration::ZERO), &mut soundcraft_mix::create_instance);
+        side.pending = (more || side.pending.is_some()).then_some(s);
         drop(side);
         if !instances.is_empty() {
             let _ = self.tx.send(Cmd::Adopt(instances));
@@ -1352,8 +1444,21 @@ impl Player {
 
     /// Creates every plugin the last session still lacks, now (before playing or opening an editor).
     pub fn finish_loading(&self) {
-        while self.side().pending.is_some() {
-            self.continue_loading();
+        let again = {
+            let mut side = self.side();
+            let Some(s) = side.last.clone() else { return };
+            let fresh = side.heavy_for.as_deref() != Some(s.name.as_str());
+            side.heavy_for = Some(s.name.clone());
+            // Heavy plugins held back until now are created in this pass.
+            if fresh && side.pending.is_none() {
+                side.pending = Some(s);
+            }
+            side.pending.is_some()
+        };
+        if again {
+            while self.side().pending.is_some() {
+                self.continue_loading();
+            }
         }
     }
 
@@ -1398,6 +1503,8 @@ impl Player {
 
     /// Opens the plugin's own editor window. Main thread only.
     pub fn open_editor(&self, track: TrackId, slot: usize) -> Result<(), String> {
+        // A plugin a big session left uncreated (see `is_heavy`) is made now.
+        self.load_slot_now(track, slot);
         self.side().open_editor((track, slot))
     }
 
@@ -1596,7 +1703,12 @@ impl Side {
 
     /// [`Side::prepare`], stopping once `budget` is spent (after at least one instance). The flag
     /// says that instances are still missing: call again for the next batch.
-    fn prepare_within(&mut self, s: &Session, budget: Option<std::time::Duration>, create: &mut impl FnMut(&str, Option<&[u8]>, f32, usize, usize) -> Option<soundcraft_mix::NewInstance>) -> (Vec<PreparedInstance>, bool) {
+    fn prepare_within(
+        &mut self,
+        s: &Session,
+        budget: Option<std::time::Duration>,
+        create: &mut impl FnMut(&str, Option<&[u8]>, f32, usize, usize) -> Option<soundcraft_mix::NewInstance>,
+    ) -> (Vec<PreparedInstance>, bool) {
         self.collect_garbage();
         let started = std::time::Instant::now();
         let sr = s.sample_rate.as_f64() as f32;
@@ -1608,10 +1720,32 @@ impl Side {
             }
             self.rate = sr;
         }
-        let specs = soundcraft_mix::instance_specs(s);
+        // States are decoded only for the instances made now: this runs every frame while a big
+        // session's plugins load.
+        let mut specs = soundcraft_mix::instance_slots(s);
+        // Rare plugins are made before common ones: some (UAD) take longer with each live JUCE
+        // plugin (Auto-Tune Pro) around, so 24 of them made after 200 cost 23 s instead of 0.3.
+        let mut uses: HashMap<String, usize> = HashMap::new();
+        for x in &specs {
+            *uses.entry(x.id.clone()).or_default() += 1;
+        }
+        specs.sort_by_key(|x| uses[&x.id]);
+        // A slot asked for now (its editor is opening) goes first.
+        let asked = self.first;
+        if let Some(i) = self.first.take().and_then(|k| specs.iter().position(|x| (x.track, x.slot) == k)) {
+            let spec = specs.remove(i);
+            specs.insert(0, spec);
+        }
         let stale: Vec<(TrackId, usize)> = self.shadow.keys().filter(|k| !specs.iter().any(|x| (x.track, x.slot) == **k)).copied().collect();
         for k in stale {
             self.forget(k);
+        }
+        // A big session leaves its heavy plugins uncreated until it is played (or saved), or the
+        // slot's editor is asked for.
+        let heavy = specs.iter().filter(|x| is_heavy(&x.id)).count();
+        if heavy >= HEAVY_DEFER_MIN && self.heavy_for.as_deref() != Some(s.name.as_str()) {
+            let want = asked;
+            specs.retain(|x| !is_heavy(&x.id) || Some((x.track, x.slot)) == want);
         }
         let total = specs.len();
         let mut out = Vec::new();
@@ -1628,10 +1762,16 @@ impl Side {
             }
             self.forget(key);
             let began = std::time::Instant::now();
-            let made = create(&spec.id, spec.state.as_deref(), sr, BLOCK, spec.ch);
+            let state = soundcraft_mix::slot_state(s, spec.track, spec.slot);
+            let made = create(&spec.id, state.as_deref(), sr, BLOCK, spec.ch);
             let track = s.tracks.iter().find(|t| t.id == spec.track).map_or("?", |t| t.name.as_str());
             let name = made.as_ref().map_or_else(|| spec.id.clone(), |m| m.plugin.info().name.to_string());
-            log::info!("plugin create {name} on {track} slot {} {} ms{}", spec.slot, began.elapsed().as_millis(), if made.is_some() { "" } else { " (failed)" });
+            log::info!(
+                "plugin create {name} on {track} slot {} {} ms{}",
+                spec.slot,
+                began.elapsed().as_millis(),
+                if made.is_some() { "" } else { " (failed)" }
+            );
             last = name;
             self.shadow.insert(key, (spec.id.clone(), spec.ch, made.is_some()));
             if let Some(soundcraft_mix::NewInstance { mut plugin, refused_state }) = made {
@@ -1715,12 +1855,7 @@ fn first_started<A: std::fmt::Debug, S, E: std::fmt::Display>(
 
 /// The output stream: the mix renders f32 into a scratch buffer allocated here (so the callback
 /// never allocates), converted to the device's sample type.
-fn build_output<T>(
-    device: &cpal::Device,
-    config: &cpal::StreamConfig,
-    mut hub: Hub,
-    channels: usize,
-) -> Result<cpal::Stream, cpal::BuildStreamError>
+fn build_output<T>(device: &cpal::Device, config: &cpal::StreamConfig, mut hub: Hub, channels: usize) -> Result<cpal::Stream, cpal::BuildStreamError>
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
@@ -1828,6 +1963,19 @@ impl soundcraft_asio::Callback for AsioCallback {
         // The driver hands over `frames` frames of `channels` interleaved samples each.
         let channels = output.len().checked_div(frames).unwrap_or(1).max(1);
         self.hub.fill(output, channels);
+    }
+}
+
+#[cfg(test)]
+mod heavy_tests {
+    use super::is_heavy;
+
+    #[test]
+    fn auto_tune_ids_are_heavy() {
+        assert!(is_heavy("vst3:415453563854413175746F2D54756E65"));
+        assert!(!is_heavy("vst3:5554535643527253636F6D7072657373"));
+        assert!(!is_heavy("eq_7band"));
+        assert!(!is_heavy("vst3:zz"));
     }
 }
 

@@ -31,6 +31,7 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         show(app, ui);
+        crate::glass::end_frame(ui.ctx());
         if ui.ctx().input(|i| i.viewport().close_requested()) {
             separate_closed(app);
         }
@@ -757,7 +758,7 @@ fn drag_label(ctx: &egui::Context, at: egui::Pos2, name: &str) {
     egui::Area::new(egui::Id::new("insert_drag_label")).order(egui::Order::Tooltip).interactable(false).fixed_pos(at + vec2(12.0, 8.0)).show(
         ctx,
         |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
+            crate::glass::opaque_popup(ui.style()).show(ui, |ui| {
                 ui.label(egui::RichText::new(name).font(bold(10.0)));
             });
         },
