@@ -242,6 +242,17 @@ pub fn tree() -> Vec<MenuNode> {
             edit.children.insert(at + i, MenuNode { label: label.into(), path: format!("Edit > {label}"), children: Vec::new() });
         }
     }
+    // Ours, not in the incumbent catalog: (menu, item to follow, label). Each label is its command's
+    // own label, so `implemented_by` resolves the command without an alias.
+    for (menu, after, label) in [
+        ("File", "Save Session Copy In...", "Collect All Audio into Audio Files"),
+        ("Track", "Duplicate...", "Show Lanes with Automation"),
+    ] {
+        if let Some(m) = roots.iter_mut().find(|n| n.label == menu) {
+            let at = m.children.iter().position(|n| n.label == after).map_or(m.children.len(), |i| i + 1);
+            m.children.insert(at, MenuNode { label: label.into(), path: format!("{menu} > {label}"), children: Vec::new() });
+        }
+    }
     roots
 }
 

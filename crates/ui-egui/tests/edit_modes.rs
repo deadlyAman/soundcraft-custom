@@ -173,14 +173,14 @@ fn f4_toggles_absolute_and_relative_grid_and_comes_back_to_the_last_one() {
 }
 
 #[test]
-fn snap_to_grid_snaps_the_edit_cursor_while_slip_moves_stay_free() {
+fn snap_to_grid_snaps_slip_drags_and_the_edit_cursor() {
     let (mut app, ctx, t, ids) = app("slip", "grabber", &[(1000, SEC)]);
     app.engine.execute("edit.snap_to_grid", &json!({})).unwrap();
     let s = app.engine.session();
     let step = s.edit.grid.step_samples(0, s.sample_rate, &s.tempo, s.frame_rate);
     drag(&ctx, &mut app, t, SEC / 2, SEC / 2 + 10_000);
     let moved = starts(&app, &ids)[0];
-    assert!(moved > 1000 && moved % step != 0, "{moved}");
+    assert!(moved > 1000 && moved % step == 0, "with Snap to Grid a Slip drag lands on a grid line: {moved}");
     app.engine.execute("edit.tool", &json!({"tool": "selector"})).unwrap();
     let at = point(&app, t, 3 * SEC + 1234);
     click(&ctx, &mut app, at);

@@ -5,7 +5,9 @@ use soundcraft_ui_egui::dialogs::Dialog;
 use soundcraft_ui_egui::{Services, SoundApp, dialogs, menus};
 
 fn harness() -> Harness<'static, SoundApp> {
-    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    // Save As starts in the data folder: use an empty one, not the Documents folder of whoever runs the tests.
+    app.ui.preferences.data_root = std::env::temp_dir().join(format!("soundcraft-save-changes-data-{}", std::process::id())).to_string_lossy().into_owned();
     Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
         |ui, app: &mut SoundApp| {
             let ctx = ui.ctx().clone();
@@ -76,10 +78,9 @@ fn save_in_the_question_saves_before_closing() {
     mute_kick(&mut h);
     close_session(&mut h);
     click(&mut h, "Save");
-    match &mut h.state_mut().dialogs.open {
-        Some(Dialog::PathPrompt { cmd, path: p, .. }) if cmd == "session.save_as" => p.clone_from(&path),
-        other => panic!("expected Save As, got {other:?}"),
-    }
+    assert!(matches!(&h.state().dialogs.open, Some(Dialog::PathPrompt { cmd, .. }) if cmd == "session.save_as"), "expected Save As");
+    let project = h.state_mut().dialogs.project.as_mut().expect("Save As has project fields");
+    (project.folder, project.name, project.subfolder) = (dir.to_string_lossy().into_owned(), "Song".into(), false);
     steps(&mut h);
     click(&mut h, "OK");
     assert!(h.state().engine.session().tracks.is_empty());
@@ -140,10 +141,9 @@ fn save_in_the_question_saves_before_opening_a_session_read_in_the_browser() {
     mute_kick(&mut h);
     open_bytes(&mut h);
     click(&mut h, "Save");
-    match &mut h.state_mut().dialogs.open {
-        Some(Dialog::PathPrompt { cmd, path: p, .. }) if cmd == "session.save_as" => p.clone_from(&path),
-        other => panic!("expected Save As, got {other:?}"),
-    }
+    assert!(matches!(&h.state().dialogs.open, Some(Dialog::PathPrompt { cmd, .. }) if cmd == "session.save_as"), "expected Save As");
+    let project = h.state_mut().dialogs.project.as_mut().expect("Save As has project fields");
+    (project.folder, project.name, project.subfolder) = (dir.to_string_lossy().into_owned(), "Song".into(), false);
     steps(&mut h);
     click(&mut h, "OK");
     assert!(h.state().engine.session().tracks.is_empty());
