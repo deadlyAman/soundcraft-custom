@@ -313,7 +313,7 @@ impl Tokens {
         border_light: Color32::from_rgb(64, 64, 66),
         edge_light: Color32::from_rgba_premultiplied(20, 20, 20, 20),
         text: Color32::from_rgb(214, 214, 214),
-        text_dim: Color32::from_rgb(150, 150, 152),
+        text_dim: Color32::from_rgb(164, 164, 166),
         text_dark: Color32::from_rgb(16, 16, 16),
         header_text: Color32::from_rgb(196, 196, 198),
         counter_bg: Color32::from_rgb(4, 4, 4),
@@ -335,7 +335,7 @@ impl Tokens {
         ruler_tick: Color32::from_rgb(96, 96, 98),
         tempo_ruler: Color32::from_rgb(0, 100, 68),
         meter_ruler: Color32::from_rgb(0, 94, 113),
-        marker_ruler: Color32::from_rgb(124, 107, 64),
+        marker_ruler: Color32::from_rgb(112, 96, 56),
         playlist_bg: Color32::from_rgb(80, 80, 80),
         playlist_alt: Color32::from_rgb(76, 76, 76),
         grid_line: Color32::from_rgb(92, 92, 94),
@@ -384,7 +384,7 @@ impl Tokens {
         slot_well: Color32::from_rgb(43, 43, 43),
         slot_empty: Color32::from_rgb(39, 39, 39),
         slot_face: [Color32::from_rgb(92, 92, 92), Color32::from_rgb(75, 75, 75)],
-        slot_bypassed: [Color32::from_rgb(66, 96, 146), Color32::from_rgb(50, 76, 120)],
+        slot_bypassed: [Color32::from_rgb(54, 84, 134), Color32::from_rgb(50, 76, 120)],
         slot_print: [Color32::from_rgb(170, 48, 48), Color32::from_rgb(130, 32, 32)],
         slot_mark: Color32::from_rgb(159, 159, 159),
     };
@@ -765,20 +765,27 @@ pub fn apply_palette(ctx: &egui::Context, palette: Palette) {
     let t = Tokens::current();
     let mut v = if palette_is_light(palette) { egui::Visuals::light() } else { egui::Visuals::dark() };
     v.panel_fill = t.panel_bg;
-    v.window_fill = t.panel_bg2;
     v.extreme_bg_color = t.slot_bg;
     v.faint_bg_color = t.panel_bg2;
     if palette == Palette::Oled {
         v.code_bg_color = t.slot_bg;
     }
-    v.selection.bg_fill = t.accent;
+    v.selection.bg_fill = t.accent_dark;
     v.widgets.inactive.weak_bg_fill = t.button;
     v.widgets.inactive.bg_fill = t.button;
     v.widgets.hovered.weak_bg_fill = t.button_hi;
     v.widgets.noninteractive.fg_stroke.color = t.text;
     v.widgets.inactive.fg_stroke.color = t.text;
-    v.window_corner_radius = egui::CornerRadius::same(6);
-    v.menu_corner_radius = egui::CornerRadius::same(4);
+    // The floating layer only (windows, menus, popups), after Apple's two-layer model: a hairline rim
+    // light, a deeper shadow and rounder corners. Content keeps its flat surfaces.
+    // shortcut: no translucency, egui cannot blur the backdrop and an unblurred see-through fill ghosts the UI behind it; add glass fill if egui gains blur.
+    let light = palette_is_light(palette);
+    v.window_fill = t.panel_bg2;
+    v.window_stroke = egui::Stroke::new(1.0, if light { Color32::from_black_alpha(48) } else { Color32::from_white_alpha(44) });
+    v.window_shadow = egui::Shadow { offset: [0, 10], blur: 28, spread: 0, color: Color32::from_black_alpha(if light { 60 } else { 120 }) };
+    v.popup_shadow = egui::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(if light { 50 } else { 100 }) };
+    v.window_corner_radius = egui::CornerRadius::same(12);
+    v.menu_corner_radius = egui::CornerRadius::same(10);
     // Keep receiving native OS appearance changes even when our palette is manual. On macOS,
     // pinning egui's theme also pins the window appearance and hides later OS changes.
     ctx.set_theme(egui::ThemePreference::System);
@@ -789,6 +796,7 @@ pub fn apply_palette(ctx: &egui::Context, palette: Palette) {
         s.spacing.item_spacing = egui::vec2(6.0, 4.0);
         s.spacing.button_padding = egui::vec2(6.0, 2.0);
         s.interaction.tooltip_delay = 0.4;
+        s.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(10.0));
     });
 }
 
@@ -882,6 +890,7 @@ mod tests {
         assert!(contrast(t.text, t.panel_bg) >= 7.0, "text on the panel");
         assert!(contrast(t.text, t.button) >= 7.0, "text on a button");
         assert!(contrast(t.text_dim, t.panel_bg2) >= 4.5, "dim text on a secondary surface");
+        assert!(contrast(t.text_dim, t.button) >= 4.5, "dim text on a button");
         assert!(contrast(t.button_border, t.button) >= 2.0, "button edge stays visible");
         assert!(contrast(t.border, t.panel_bg) >= 1.2, "separators stay visible");
 

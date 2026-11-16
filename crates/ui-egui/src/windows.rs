@@ -804,7 +804,7 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
             for (name, fmt) in busses {
                 let key = egui::Id::new(("bus_name", name.clone()));
                 let mut edit: String = ui.ctx().memory(|m| m.data.get_temp(key)).unwrap_or_else(|| name.clone());
-                let r = ui.text_edit_singleline(&mut edit);
+                let r = ui.add_sized([240.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(&mut edit));
                 ui.ctx().memory_mut(|m| m.data.insert_temp(key, edit.clone()));
                 if r.lost_focus() && edit != name {
                     let _ = app.run("setup.io", json!({"action": "rename_bus", "name": name, "new_name": edit}));

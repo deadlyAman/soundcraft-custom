@@ -214,7 +214,7 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
             _ if track.kind == TrackKind::Instrument => instrument_slot(app, ui, track, sr),
             Some(k) => insert_slot(app, ui, track, k, sr),
             None if track.kind == TrackKind::Midi => {
-                ui.painter().text(sr.center(), Align2::CENTER_CENTER, "MIDI in: all", regular(9.0), t.text_dim);
+                ui.painter().text(sr.center(), Align2::CENTER_CENTER, "MIDI in: all", regular(10.0), t.text_dim);
             }
             None => {}
         }
@@ -225,7 +225,7 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
         if has_input {
             let on = app.engine.session().edit.flag(&format!("object.{}", id.0));
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(sec));
-            let label = egui::RichText::new(if on { "OBJECT" } else { "BED" }).font(bold(9.0));
+            let label = egui::RichText::new(if on { "OBJECT" } else { "BED" }).font(bold(10.0));
             if c.add_sized(sec.size(), egui::Button::new(label).selected(on)).on_hover_text("Route as an immersive object or to the bed").clicked() {
                 let _ = app.run("track.object", json!({"tracks": [id.0], "object": !on}));
             }
@@ -309,7 +309,7 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
         route_popup(app, &resp, id, false);
         // Automation mode.
         let am_r = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 51.0), vec2(inner_w - 4.0, 16.0));
-        ui.painter().text(pos2(am_r.center().x, am_r.min.y - 1.0), Align2::CENTER_BOTTOM, "", regular(9.0), t.text_dim);
+        ui.painter().text(pos2(am_r.center().x, am_r.min.y - 1.0), Align2::CENTER_BOTTOM, "", regular(10.0), t.text_dim);
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(am_r));
         let mode = track.mixer.automation_mode;
         let col = if mode == soundcraft_model::AutomationMode::Read {
@@ -458,7 +458,7 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
         meter(ui, mr, md.level[0], md.hold[0], md.clip);
     }
     if md.gr > 0.1 {
-        ui.painter().text(pos2(mr.center().x, mr.min.y - 3.0), Align2::CENTER_BOTTOM, format!("-{:.0}", md.gr), regular(8.0), t.meter_yellow);
+        ui.painter().text(pos2(mr.center().x, mr.min.y - 3.0), Align2::CENTER_BOTTOM, format!("-{:.0}", md.gr), regular(10.0), t.meter_yellow);
     }
     // Volume readout and name.
     let vr = Rect::from_min_size(pos2(x0 + 4.0, r.max.y - bottom_h + 4.0), vec2(inner_w - 8.0, 15.0));
@@ -485,7 +485,7 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
         TrackKind::Folder => "folder",
         TrackKind::Video => "video",
     };
-    ui.painter().text(pos2(vr.center().x, vr.max.y + 9.0), Align2::CENTER_CENTER, kind, regular(9.5), t.text_dim);
+    ui.painter().text(pos2(vr.center().x, vr.max.y + 9.0), Align2::CENTER_CENTER, kind, regular(10.0), t.text_dim);
     if !app.ui.name_on_top {
         strip_name(app, ui, track, Rect::from_min_size(pos2(x0, r.max.y - 26.0), vec2(inner_w, 18.0)), selected);
     }
@@ -674,7 +674,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
             let color = if missing { t.text_dim.gamma_multiply(0.7) } else { t.text };
             used_slot(ui.painter(), r, faces, Mark::Dot, name, color, None);
             if i.print {
-                let badge = ui.painter().layout_no_wrap("P".into(), bold(8.0), t.text);
+                let badge = ui.painter().layout_no_wrap("P".into(), bold(10.0), t.text);
                 let at = pos2(r.max.x - badge.size().x - 3.0, r.min.y + 1.0);
                 ui.painter().galley(at, badge, t.text);
             }
@@ -1269,7 +1269,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
                     ui.label(egui::RichText::new(route_name(app, &send.target)).color(Tokens::current().counter_text));
                 });
             });
-            ui.label(egui::RichText::new("DESTINATION").size(8.0).color(Tokens::current().text_dim));
+            ui.label(egui::RichText::new("DESTINATION").size(10.0).color(Tokens::current().text_dim));
             send_route_menu(app, ui, id, slot, Some(&send.target));
             ui.separator();
             if ui.button("Remove send").clicked() {
@@ -1467,7 +1467,7 @@ fn editable_readout(
             started = true;
             ui.data_mut(|d| d.insert_temp(text_id, edit_initial.to_string()));
         } else {
-            ui.painter().with_clip_rect(r).text(r.center(), Align2::CENTER_CENTER, display, regular(9.0), t.counter_text);
+            ui.painter().with_clip_rect(r).text(r.center(), Align2::CENTER_CENTER, display, regular(10.5), t.counter_text);
         }
         response = Some(resp);
     }
@@ -1479,7 +1479,7 @@ fn editable_readout(
             .id(id.with("editor"))
             .frame(egui::Frame::NONE)
             .horizontal_align(egui::Align::Center)
-            .font(regular(9.0))
+            .font(regular(10.5))
             .desired_width(r.width());
         let edit_resp = child.add_sized(r.size(), edit);
         if started {
@@ -1543,7 +1543,7 @@ fn send_level_scale(ui: &mut Ui, db: f32) {
             Align2::CENTER_TOP
         };
         let label = if mark > 0.0 { format!("+{mark:.0}") } else { format!("{mark:.0}") };
-        ui.painter().text(pos2(x, line_y + 5.0), align, label, regular(8.0), t.text_dim);
+        ui.painter().text(pos2(x, line_y + 5.0), align, label, regular(10.0), t.text_dim);
     }
     let x = r.min.x + r.width() * soundcraft_model::fader_db_to_pos(db);
     ui.painter().line_segment([pos2(x, r.min.y), pos2(x, line_y + 3.0)], Stroke::new(2.0, t.counter_text));

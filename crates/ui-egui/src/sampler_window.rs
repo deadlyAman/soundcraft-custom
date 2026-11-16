@@ -242,7 +242,7 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
         p.line_segment([pos2(x, r.min.y), pos2(x, r.max.y)], Stroke::new(1.5, *col));
         let flag = Rect::from_min_size(pos2(x, r.min.y), vec2(12.0, 12.0));
         p.rect_filled(flag, 1.0, *col);
-        p.text(flag.center(), Align2::CENTER_CENTER, *tag, regular(9.0), t.text_dark);
+        p.text(flag.center(), Align2::CENTER_CENTER, *tag, regular(10.0), t.text_dark);
     }
     // Dragging the nearest marker sets its parameter.
     let grab_id = ui.id().with(("sample_marker", tid.0));

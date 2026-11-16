@@ -88,7 +88,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 p.line_segment([pos2(x - 8.0, y_of(10)), pos2(x - 8.0, y_of(-10))], Stroke::new(1.0, ink));
                 let m = s.tempo.meter_at_tick(base + bar_tick);
                 let bb = s.tempo.bar_beat_at_tick(base + bar_tick);
-                p.text(pos2(x - 6.0, y_of(12)), Align2::LEFT_BOTTOM, bb.bar.to_string(), regular(9.0), Color32::from_rgb(120, 110, 100));
+                p.text(pos2(x - 6.0, y_of(12)), Align2::LEFT_BOTTOM, bb.bar.to_string(), regular(10.0), Color32::from_rgb(120, 110, 100));
                 bar_tick += m.ticks_per_bar().max(1);
                 guard += 1;
             }

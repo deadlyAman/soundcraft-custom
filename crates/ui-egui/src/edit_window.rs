@@ -409,6 +409,11 @@ fn wave_view_zoom_input(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) -> bo
     notches != 0.0
 }
 
+/// Text on a playlist or lane background (80 / 70 grey in Dark): `text_dim` is under 4.5:1 there.
+fn lane_text(t: &Tokens) -> Color32 {
+    t.text.lerp_to_gamma(t.text_dim, 0.25)
+}
+
 /// "Wave ×2.0" at the top right of the track area while the display factor is not 1; click resets.
 fn wave_view_zoom_badge(app: &mut SoundApp, ui: &mut Ui, tl: Rect) {
     let z = app.ui.wave_view_zoom;
@@ -599,8 +604,8 @@ fn tempo_editor(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
         painter.circle_filled(pos2(x, y_of(e.bpm)), 3.0, Color32::from_rgb(140, 230, 160));
     }
     painter.add(Shape::line(pts, Stroke::new(1.5, Color32::from_rgb(140, 230, 160))));
-    painter.text(pos2(tl.min.x + 4.0, row.min.y + 8.0), Align2::LEFT_CENTER, format!("{hi:.0}"), regular(9.0), Color32::from_rgb(120, 160, 130));
-    painter.text(pos2(tl.min.x + 4.0, row.max.y - 8.0), Align2::LEFT_CENTER, format!("{lo:.0}"), regular(9.0), Color32::from_rgb(120, 160, 130));
+    painter.text(pos2(tl.min.x + 4.0, row.min.y + 8.0), Align2::LEFT_CENTER, format!("{hi:.0}"), regular(10.0), Color32::from_rgb(120, 160, 130));
+    painter.text(pos2(tl.min.x + 4.0, row.max.y - 8.0), Align2::LEFT_CENTER, format!("{lo:.0}"), regular(10.0), Color32::from_rgb(120, 160, 130));
     let resp = ui.interact(row, ui.id().with("tempo_editor"), Sense::click());
     if resp.clicked()
         && let Some(p) = resp.interact_pointer_pos()
@@ -1231,7 +1236,7 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
         let lane = Rect::from_min_max(pos2(tl.min.x, y), pos2(tl.max.x, y + LANE_H));
         let head = Rect::from_min_max(pos2(row.min.x + 12.0, y), pos2(tl.min.x, y + LANE_H));
         ui.painter().rect_filled(lane, 0.0, t.playlist_lane);
-        ui.painter().text(pos2(head.min.x + 4.0, head.center().y), Align2::LEFT_CENTER, &pl.name, regular(10.5), t.text_dim);
+        ui.painter().text(pos2(head.min.x + 4.0, head.center().y), Align2::LEFT_CENTER, &pl.name, regular(10.5), lane_text(&t));
         let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
         for c in &pl.clips {
             draw_clip(app, &painter, &s, track, c, tl, lane, false);
@@ -2114,7 +2119,7 @@ fn draw_clip(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track
         painter.line_segment([pos2(icon.center().x, icon.min.y), pos2(icon.center().x, icon.max.y)], Stroke::new(1.0, col));
         painter.rect_filled(Rect::from_center_size(pos2(icon.center().x, icon.center().y + 2.0), vec2(icon.width(), 3.0)), 1.0, col);
         if !editing {
-            painter.text(pos2(icon.max.x + 3.0, icon.center().y), Align2::LEFT_CENTER, text, regular(9.5), col);
+            painter.text(pos2(icon.max.x + 3.0, icon.center().y), Align2::LEFT_CENTER, text, regular(10.0), col);
         }
     }
     if !dim && let Some(grip) = clip_gain_handle(s, tl, lane, clip) {
@@ -2152,7 +2157,7 @@ fn draw_clip(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track
     // Optional clip overlays (View › Clip).
     let ov = Color32::from_rgb(16, 16, 16);
     if s.edit.flag("view.clip.rating") && clip.rating > 0 && name_h > 0.0 {
-        painter.text(pos2(r.max.x - 18.0, r.min.y + 7.0), Align2::RIGHT_CENTER, "★".repeat(usize::from(clip.rating.min(5))), regular(9.0), ov);
+        painter.text(pos2(r.max.x - 18.0, r.min.y + 7.0), Align2::RIGHT_CENTER, "★".repeat(usize::from(clip.rating.min(5))), regular(10.0), ov);
     }
     if s.edit.flag("view.clip.sync_point") && clip.sync_point > 0 {
         let x = x_of(s, tl, clip.start + clip.sync_point);
@@ -2183,10 +2188,10 @@ fn draw_clip(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track
     if let Some(tt) = time_text
         && r.height() > 30.0
     {
-        painter.with_clip_rect(r.intersect(lane)).text(pos2(r.min.x.max(lane.min.x) + 4.0, r.max.y - 7.0), Align2::LEFT_CENTER, tt, regular(9.0), ov);
+        painter.with_clip_rect(r.intersect(lane)).text(pos2(r.min.x.max(lane.min.x) + 4.0, r.max.y - 7.0), Align2::LEFT_CENTER, tt, regular(10.0), ov);
     }
     if s.edit.flag("view.clip.effects_status") && s.edit.values.keys().any(|k| k.starts_with(&format!("clip_fx.{}.", clip.id.0))) {
-        painter.text(pos2(r.max.x - 6.0, r.max.y - 7.0), Align2::RIGHT_CENTER, "FX", bold(9.0), Color32::from_rgb(250, 230, 120));
+        painter.text(pos2(r.max.x - 6.0, r.max.y - 7.0), Align2::RIGHT_CENTER, "FX", bold(10.0), Color32::from_rgb(250, 230, 120));
     }
     if s.edit.flag("view.clip.overlap_shadows") {
         // Shade where a later clip covers this one (crossfades and layered edits).
@@ -2199,7 +2204,7 @@ fn draw_clip(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track
         }
     }
     if clip.edit_locked || clip.time_locked {
-        painter.text(pos2(r.max.x - 10.0, r.min.y + 7.0), Align2::CENTER_CENTER, "🔒", regular(9.0), Color32::WHITE);
+        painter.text(pos2(r.max.x - 10.0, r.min.y + 7.0), Align2::CENTER_CENTER, "🔒", regular(10.0), Color32::WHITE);
     }
     if clip_name_shown(s, lane) {
         let left = r.min.x.max(lane.min.x) + 2.0;
@@ -2262,7 +2267,7 @@ fn draw_automation(painter: &egui::Painter, s: &Session, track: &Track, p: &Auto
             }
         }
     }
-    painter.text(pos2(lane.min.x + 6.0, lane.min.y + 9.0), Align2::LEFT_CENTER, lane_label(track, p), regular(10.0), t.text_dim);
+    painter.text(pos2(lane.min.x + 6.0, lane.min.y + 9.0), Align2::LEFT_CENTER, lane_label(track, p), regular(10.0), lane_text(&t));
 }
 
 /// The values an automation lane spans, bottom to top.
@@ -2778,7 +2783,7 @@ fn gain_text_edit(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, tl
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
     let edit = egui::TextEdit::singleline(&mut text)
         .desired_width(r.width())
-        .font(regular(9.5))
+        .font(regular(10.0))
         .margin(vec2(3.0, 1.0))
         .id(egui::Id::new("clip_gain_edit_box"));
     let resp = child.put(r, edit);

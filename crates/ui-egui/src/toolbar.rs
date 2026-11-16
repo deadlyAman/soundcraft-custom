@@ -442,7 +442,7 @@ fn plugin_editor_button(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let resp = icon_button(ui, vec2(26.0, 26.0), "gear", false, "Open plugin editor (selected track)");
     let r = resp.rect;
-    ui.painter().text(pos2(r.center().x, r.max.y + 2.0), Align2::CENTER_TOP, "Plugin", bold(9.0), t.text_dim);
+    ui.painter().text(pos2(r.center().x, r.max.y + 2.0), Align2::CENTER_TOP, "Plugin", bold(10.0), t.text_dim);
     if resp.clicked() {
         let sel = app.engine.session().edit.selected_tracks.iter().copied().next();
         let Some(track) = sel.and_then(|id| app.engine.session().track(id)) else {

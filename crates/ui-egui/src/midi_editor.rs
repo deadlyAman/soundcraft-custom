@@ -176,7 +176,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
                 pos2(key.max.x - 3.0, key.center().y),
                 Align2::RIGHT_CENTER,
                 soundcraft_midi::note_name(pitch as u8),
-                regular(8.0),
+                regular(10.0),
                 Color32::from_rgb(40, 40, 40),
             );
             painter.line_segment([pos2(roll.min.x, y + ROW_H), pos2(roll.max.x, y + ROW_H)], Stroke::new(1.0, Color32::from_rgb(64, 64, 68)));
