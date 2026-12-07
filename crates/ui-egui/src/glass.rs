@@ -44,6 +44,41 @@ pub(crate) fn style(v: &mut egui::Visuals) {
     }
 }
 
+/// Glass behind a panel of the main window: everything painted before this call (the playlist) shows
+/// blurred through `rect`; what the panel paints after it sits on the glass. No-op with glass off.
+pub fn panel(painter: &egui::Painter, rect: Rect) {
+    if !on() || !rect.is_positive() {
+        return;
+    }
+    let dark = painter.ctx().global_style().visuals.dark_mode;
+    painter.add(Shape::Callback(egui_wgpu::glass::marker(egui_wgpu::glass::GlassMarker { rect, radius: 0.0, dark, reduce_transparency: false })));
+    // A lighter veil than a floating surface gets: the panel is meant to show what is behind it.
+    painter.add(Shape::rect_filled(rect, 0.0, Color32::from_black_alpha(if dark { 14 } else { 5 })));
+}
+
+/// A panel fill that lets the glass behind it show: scaled toward clear while glass is on.
+pub fn tint(c: Color32) -> Color32 {
+    if on() { c.gamma_multiply(0.22) } else { c }
+}
+
+/// A well behind the controls of a glass panel: nearly clear while glass is on.
+pub fn well(c: Color32) -> Color32 {
+    if on() { c.gamma_multiply(0.07) } else { c }
+}
+
+static IN_PANEL: AtomicBool = AtomicBool::new(false);
+
+/// Marks that the glass panel's controls are being drawn (the edit window's track headers), so
+/// shared widgets such as empty insert slots can go see-through there and stay opaque elsewhere.
+pub fn set_in_panel(on: bool) {
+    IN_PANEL.store(on, Ordering::Relaxed);
+}
+
+/// An empty slot's fill: see-through inside the glass panel, unchanged anywhere else.
+pub fn slot_fill(c: Color32) -> Color32 {
+    if IN_PANEL.load(Ordering::Relaxed) && on() { c.gamma_multiply(0.3) } else { c }
+}
+
 /// A window frame with the opaque floating look, for windows that never get glass (plugin windows).
 pub fn opaque_window(style: &egui::Style) -> Frame {
     let mut v = style.visuals.clone();

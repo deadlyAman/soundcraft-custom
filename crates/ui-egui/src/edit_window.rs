@@ -283,14 +283,22 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     }
     app.edit_layout.content_h = content_h;
     let clip_rect = Rect::from_min_max(pos2(full.min.x, tl.min.y), pos2(full.max.x, tl.max.y));
-    for (id, r) in app.edit_layout.rows.clone() {
-        let row = rect(r);
-        if row.max.y >= clip_rect.min.y && row.min.y <= clip_rect.max.y {
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(row));
-            child.set_clip_rect(clip_rect);
-            track_row(app, &mut child, TrackId(id), row, tl, &cols);
+    // The playlist first, out to the left edge; then the header column on liquid glass over it.
+    for pass in [RowPass::Lane, RowPass::Head] {
+        crate::glass::set_in_panel(pass == RowPass::Head);
+        if pass == RowPass::Head {
+            crate::glass::panel(&ui.painter().with_clip_rect(clip_rect), Rect::from_min_max(pos2(full.min.x, tl.min.y), pos2(tl.min.x, tl.max.y)));
+        }
+        for (id, r) in app.edit_layout.rows.clone() {
+            let row = rect(r);
+            if row.max.y >= clip_rect.min.y && row.min.y <= clip_rect.max.y {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(row));
+                child.set_clip_rect(clip_rect);
+                track_row(app, &mut child, TrackId(id), row, tl, &cols, pass);
+            }
         }
     }
+    crate::glass::set_in_panel(false);
     // Below the tracks a click clears the selection and a double-click opens New Tracks.
     let empty = Rect::from_min_max(pos2(full.min.x, y.max(tl.min.y)), tl.max);
     if empty.height() > 4.0 {
@@ -949,10 +957,8 @@ fn tab_list(app: &mut SoundApp, ui: &mut Ui, rulers: Rect, ids: &[String], title
             return;
         }
     }
-    let widest = ids
-        .iter()
-        .map(|id| ui.painter().layout_no_wrap(ruler_label(id).to_owned(), bold(11.0), Color32::WHITE).size().x)
-        .fold(0.0f32, f32::max);
+    let widest =
+        ids.iter().map(|id| ui.painter().layout_no_wrap(ruler_label(id).to_owned(), bold(11.0), Color32::WHITE).size().x).fold(0.0f32, f32::max);
     // The names end 12 px short of the header's right edge.
     let right = rulers.min.x + HEADER_W - 12.0 - widest - 6.0;
     let top = rulers.min.y + 5.0 + 18.0 + 3.0;
@@ -991,41 +997,59 @@ fn views_button(app: &mut SoundApp, ui: &mut Ui, rulers: Rect) {
 
 // ---- track rows ------------------------------------------------------------------------------
 
-fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect, tl: Rect, cols: &[Column]) {
+/// Which half of a track row to draw: the playlist lane (drawn first, and wide enough to show under
+/// the glass header) or the header columns on top of it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowPass {
+    Lane,
+    Head,
+}
+
+fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect, tl: Rect, cols: &[Column], pass: RowPass) {
     let t = Tokens::current();
     let s = app.engine.session_arc();
     let Some(track) = s.track(id) else { return };
     let selected = s.edit.selected_tracks.contains(&id);
     let head = Rect::from_min_max(row.min, pos2(row.min.x + HEADER_W, row.max.y));
     let (head_bg, lane_bg) = crate::theme::track_backgrounds(track.color, selected, app.ui.track_tint);
-    let mut x = head.max.x;
-    for &(col, _, _, w) in cols {
-        header_column(app, ui, track, col, Rect::from_min_size(pos2(x, row.min.y), vec2(w, row.height() - lanes_h(track))), head_bg);
-        x += w;
-    }
     let main_h = track.height.points();
     let lane = lane_rect(track, row, tl);
-    ui.painter().rect_filled(head, 0.0, head_bg);
-    ui.painter().rect_filled(Rect::from_min_size(head.min, vec2(STRIP_W, head.height())), 0.0, rgb(track.color));
-    ui.painter().line_segment([pos2(head.min.x, row.max.y + 0.5), pos2(tl.max.x, row.max.y + 0.5)], Stroke::new(1.0, t.border));
-    ui.painter().hline(head.min.x + STRIP_W..=head.max.x, head.min.y + 0.5, Stroke::new(1.0, t.edge_light));
-    track_header(app, ui, track, Rect::from_min_size(head.min, vec2(head.width(), head.height() - lanes_h(track))), selected, head_bg);
-    // Audio files dropped from outside on the header: the sampler (instrument) or the edit cursor.
-    if track.kind == TrackKind::Instrument {
-        crate::sampler_window::drop_target(app, ui.ctx(), head, id);
-    } else if track.kind == TrackKind::Audio {
-        crate::file_drop::audio_lane(app, ui, head, tl, id);
+    if pass == RowPass::Head {
+        let mut x = head.max.x;
+        for &(col, _, _, w) in cols {
+            header_column(app, ui, track, col, Rect::from_min_size(pos2(x, row.min.y), vec2(w, row.height() - lanes_h(track))), head_bg);
+            x += w;
+        }
+        ui.painter().rect_filled(head, 0.0, crate::glass::tint(head_bg));
+        ui.painter().rect_filled(Rect::from_min_size(head.min, vec2(STRIP_W, head.height())), 0.0, rgb(track.color));
+        ui.painter().line_segment([pos2(head.min.x, row.max.y + 0.5), pos2(tl.max.x, row.max.y + 0.5)], Stroke::new(1.0, t.border));
+        ui.painter().hline(head.min.x + STRIP_W..=head.max.x, head.min.y + 0.5, Stroke::new(1.0, t.edge_light));
+        track_header(app, ui, track, Rect::from_min_size(head.min, vec2(head.width(), head.height() - lanes_h(track))), selected, head_bg);
+        // Audio files dropped from outside on the header: the sampler (instrument) or the edit cursor.
+        if track.kind == TrackKind::Instrument {
+            crate::sampler_window::drop_target(app, ui.ctx(), head, id);
+        } else if track.kind == TrackKind::Audio {
+            crate::file_drop::audio_lane(app, ui, head, tl, id);
+        }
+        ui.painter().vline(tl.min.x - 0.5, row.y_range(), Stroke::new(1.0, t.border));
+        if track.view == "playlists" {
+            playlist_lanes(app, ui, track, row, main_h, tl);
+        }
+        auto_lanes(app, ui, track, row, tl, head_bg, lane_bg, selected, pass);
+        return;
     }
-    // Lane.
-    ui.painter().vline(tl.min.x - 0.5, row.y_range(), Stroke::new(1.0, t.border));
-    let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
-    painter.rect_filled(lane, 0.0, lane_bg);
+    // Lane: drawn out to the left edge, so the playlist shows through the glass header.
+    let lane_view = Rect::from_min_max(pos2(row.min.x, lane.min.y), lane.max);
+    let painter = ui.painter().with_clip_rect(lane_view.intersect(ui.clip_rect()));
+    painter.rect_filled(lane_view, 0.0, lane_bg);
+    let lane_full = lane;
+    let lane = lane_view;
     let s = app.engine.session_arc();
     // Shown grid lines go over the clips; otherwise the bar lines stay behind them.
     if !s.edit.grid_lines {
         grid_lines(&painter, &s, tl, lane);
     }
-    let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
+    let view = Range::new(sample_at(&s, tl, lane.min.x), sample_at(&s, tl, tl.max.x));
     let auto_view = AutoParam::parse(&track.view);
     for clip in track.clips() {
         if !clip.range().overlaps(&view) {
@@ -1054,25 +1078,35 @@ fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect, tl: Rect, 
             painter.rect_filled(Rect::from_min_max(pos2(x0, lane.min.y), pos2(x1, lane.max.y)), 0.0, t.selection);
         }
     }
-    lane_interaction(app, ui, track, lane, tl);
-    if track.view == "playlists" {
-        playlist_lanes(app, ui, track, row, main_h, tl);
-    }
-    auto_lanes(app, ui, track, row, tl, head_bg, lane_bg, selected);
+    lane_interaction(app, ui, track, lane_full, tl);
+    auto_lanes(app, ui, track, row, tl, head_bg, lane_bg, selected, pass);
 }
 
 /// The automation lanes under a track: a header with the lane's parameter selector, add and remove
 /// buttons, and a body that draws and edits the lane like the track's own automation view.
-fn auto_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, tl: Rect, head_bg: Color32, lane_bg: Color32, selected: bool) {
+fn auto_lanes(
+    app: &mut SoundApp,
+    ui: &mut Ui,
+    track: &Track,
+    row: Rect,
+    tl: Rect,
+    head_bg: Color32,
+    lane_bg: Color32,
+    selected: bool,
+    pass: RowPass,
+) {
     let t = Tokens::current();
-    let s = app.engine.session_arc();
     let id = track.id;
     for (i, lid) in track.shown_lanes.iter().enumerate().filter(|_| track.lanes_open) {
         let Some(param) = AutoParam::parse(lid) else { continue };
         let y = row.max.y - lanes_h(track) + i as f32 * AUTO_LANE_H;
         let head = Rect::from_min_max(pos2(row.min.x + STRIP_W, y), pos2(tl.min.x, y + AUTO_LANE_H));
         let lane = Rect::from_min_max(pos2(tl.min.x, y), pos2(tl.max.x, y + AUTO_LANE_H));
-        ui.painter().rect_filled(head, 0.0, head_bg);
+        if pass == RowPass::Lane {
+            auto_lane_body(app, ui, track, &param, lane, tl, i, lane_bg, selected);
+            continue;
+        }
+        ui.painter().rect_filled(head, 0.0, crate::glass::tint(head_bg));
         ui.painter().hline(row.min.x + STRIP_W..=tl.max.x, y + 0.5, Stroke::new(1.0, t.border));
         let sel = Rect::from_min_size(pos2(head.min.x + 6.0, y + 5.0), vec2(105.0, 17.0));
         let resp = header_selector(ui, sel, ui.id().with(("lane_sel", id.0, i)), &lane_label(track, &param), t.text, true);
@@ -1093,19 +1127,36 @@ fn auto_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, tl: Rec
                 let _ = app.run(cmd, params);
             }
         }
-        let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
-        painter.rect_filled(lane, 0.0, lane_bg);
-        grid_lines(&painter, &s, tl, lane);
-        draw_automation(&painter, &s, track, &param, tl, lane);
-        let sel_r = s.edit.selection;
-        if selected && !sel_r.is_empty() {
-            let (x0, x1) = (x_of(&s, tl, sel_r.start).max(lane.min.x), x_of(&s, tl, sel_r.end).min(lane.max.x));
-            if x1 > x0 {
-                painter.rect_filled(Rect::from_min_max(pos2(x0, lane.min.y), pos2(x1, lane.max.y)), 0.0, t.selection);
-            }
-        }
-        auto_lane_interaction(app, ui, track, &param, lane, tl, i);
     }
+}
+
+/// The body of an automation lane under a track, wide enough to show under the glass header.
+fn auto_lane_body(
+    app: &mut SoundApp,
+    ui: &mut Ui,
+    track: &Track,
+    param: &AutoParam,
+    lane: Rect,
+    tl: Rect,
+    i: usize,
+    lane_bg: Color32,
+    selected: bool,
+) {
+    let t = Tokens::current();
+    let s = app.engine.session_arc();
+    let view = Rect::from_min_max(pos2(ui.max_rect().min.x, lane.min.y), lane.max);
+    let painter = ui.painter().with_clip_rect(view.intersect(ui.clip_rect()));
+    painter.rect_filled(view, 0.0, lane_bg);
+    grid_lines(&painter, &s, tl, lane);
+    draw_automation(&painter, &s, track, param, tl, lane);
+    let sel_r = s.edit.selection;
+    if selected && !sel_r.is_empty() {
+        let (x0, x1) = (x_of(&s, tl, sel_r.start).max(lane.min.x), x_of(&s, tl, sel_r.end).min(lane.max.x));
+        if x1 > x0 {
+            painter.rect_filled(Rect::from_min_max(pos2(x0, lane.min.y), pos2(x1, lane.max.y)), 0.0, t.selection);
+        }
+    }
+    auto_lane_interaction(app, ui, track, param, lane, tl, i);
 }
 
 /// Pointer editing on a lane under the track: breakpoints, pencil, and the selection.
@@ -1657,7 +1708,7 @@ fn header_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: R
     match col {
         "io" => io_column(app, ui, track, r),
         "comments" => {
-            ui.painter().rect_filled(r, 0.0, head_bg);
+            ui.painter().rect_filled(r, 0.0, crate::glass::tint(head_bg));
             ui.painter().vline(r.min.x, r.y_range(), Stroke::new(1.0, Tokens::current().border));
             let mut c = track.comments.clone();
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink(3.0)));
@@ -1674,7 +1725,7 @@ fn header_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: R
 fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
     let t = Tokens::current();
     let id = track.id;
-    ui.painter().rect_filled(r, 0.0, track_tint(t.slot_well, track.color, TRACK_TINT_SECTION));
+    ui.painter().rect_filled(r, 0.0, crate::glass::well(track_tint(t.slot_well, track.color, TRACK_TINT_SECTION)));
     let ui = column_ui(ui, "io", r);
     let row = |y: f32, h: f32| (r.height() >= y + h + 1.0).then_some(Rect::from_min_size(r.min + vec2(7.0, y), vec2(r.width() - 14.0, h)));
     if let Some(input) = row(4.0, 15.0) {
@@ -1724,7 +1775,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
 /// on a neutral well, or on tracks too short for three of them, a row of squares.
 fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: Rect) {
     let t = Tokens::current();
-    ui.painter().rect_filled(r, 0.0, track_tint(t.slot_well, track.color, TRACK_TINT_SECTION));
+    ui.painter().rect_filled(r, 0.0, crate::glass::well(track_tint(t.slot_well, track.color, TRACK_TINT_SECTION)));
     let rows = if r.height() < 16.0 { 0 } else { ((r.height() - 16.0) / 18.0) as usize + 1 };
     let cell = |row: usize| Rect::from_min_size(pos2(r.min.x + 4.0, r.min.y + 1.0 + row as f32 * 18.0), vec2(r.width() - 8.0, 15.0));
     let square = |i: usize, row: usize| Rect::from_min_size(cell(row).min + vec2(i as f32 * 14.0, 0.0), vec2(10.0, 15.0));
@@ -1747,7 +1798,7 @@ fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: R
     }
     if rows == 2 {
         for i in 0..5 {
-            ui.painter().rect_filled(square(i, 1), 1.5, track_tint(t.slot_empty, track.color, TRACK_TINT_EMPTY));
+            ui.painter().rect_filled(square(i, 1), 1.5, crate::glass::slot_fill(track_tint(t.slot_empty, track.color, TRACK_TINT_EMPTY)));
         }
     }
 }
@@ -2188,7 +2239,13 @@ fn draw_clip(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track
     if let Some(tt) = time_text
         && r.height() > 30.0
     {
-        painter.with_clip_rect(r.intersect(lane)).text(pos2(r.min.x.max(lane.min.x) + 4.0, r.max.y - 7.0), Align2::LEFT_CENTER, tt, regular(10.0), ov);
+        painter.with_clip_rect(r.intersect(lane)).text(
+            pos2(r.min.x.max(lane.min.x) + 4.0, r.max.y - 7.0),
+            Align2::LEFT_CENTER,
+            tt,
+            regular(10.0),
+            ov,
+        );
     }
     if s.edit.flag("view.clip.effects_status") && s.edit.values.keys().any(|k| k.starts_with(&format!("clip_fx.{}.", clip.id.0))) {
         painter.text(pos2(r.max.x - 6.0, r.max.y - 7.0), Align2::RIGHT_CENTER, "FX", bold(10.0), Color32::from_rgb(250, 230, 120));
@@ -2984,7 +3041,11 @@ fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
         let clips: Vec<ClipId> = if r.is_empty() {
             Vec::new()
         } else {
-            s.tracks.iter().filter(|t| tracks.contains(&t.id)).flat_map(|t| t.clips().iter().filter(|c| c.start < r.end && c.end() > r.start).map(|c| c.id)).collect()
+            s.tracks
+                .iter()
+                .filter(|t| tracks.contains(&t.id))
+                .flat_map(|t| t.clips().iter().filter(|c| c.start < r.end && c.end() > r.start).map(|c| c.id))
+                .collect()
         };
         if *tracks != s.edit.selected_tracks || r != s.edit.selection || clips != s.edit.selected_clips {
             let ids: Vec<u64> = tracks.iter().map(|x| x.0).collect();

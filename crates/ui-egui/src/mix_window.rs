@@ -530,7 +530,9 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Instrument"));
     match info {
         Some(info) => used_slot(ui.painter(), r, track_faces(t.slot_face, track.color), Mark::Dot, info.short_name, t.text, None),
-        None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot, track_tint(t.slot_empty, track.color, TRACK_TINT_EMPTY)),
+        None => {
+            empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot, crate::glass::slot_fill(track_tint(t.slot_empty, track.color, TRACK_TINT_EMPTY)))
+        }
     }
     let hosted = ins.is_some_and(|i| soundcraft_mix::is_third_party(&i.plugin));
     if resp.clicked() && hosted {
@@ -660,7 +662,9 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     // dark and faded, null in the signal path, same menu as any insert.
     let missing = ins.is_some() && info.is_none();
     match &ins {
-        None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot, track_tint(t.slot_empty, track.color, TRACK_TINT_EMPTY)),
+        None => {
+            empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot, crate::glass::slot_fill(track_tint(t.slot_empty, track.color, TRACK_TINT_EMPTY)))
+        }
         Some(i) => {
             // A bypassed insert keeps its blue face: that colour means bypassed.
             // A printing insert is one static red; bypass wins when both are set.
@@ -1248,18 +1252,24 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
             if level_resp.dragged() {
                 // Use this frame's pointer movement. `Response::drag_delta()` is cumulative, so
                 // applying it to the already-updated value made trackpad adjustment accelerate.
-                let (dy, fine) = ui.input(|i| (i.pointer.delta().y, i.modifiers.shift));
+                let (dy, fine) = ui.input(|i| (i.pointer.delta().y, i.modifiers.shift || i.modifiers.command || i.modifiers.ctrl));
                 let db = dragged_send_db(s.level_db, dy, fine);
                 let _ =
                     app.engine.execute_merged("mix.send_level", &json!({"track": id.0, "slot": slot, "db": db}), &format!("send:{}:{slot}", id.0));
             }
             let _ = level_resp.clone().on_hover_text(format!(
-                "Send {which} to {name}: {} dB\nClick for the send fader · drag vertically to adjust · Shift-drag for fine control · Alt-click for 0 dB · right-click for options",
+                "Send {which} to {name}: {} dB\nClick for the send fader · drag vertically to adjust · Ctrl- or Shift-drag for fine control · Alt-click for 0 dB · right-click for options",
                 db_text(s.level_db)
             ));
             level_resp.context_menu(|ui| send_options_menu(app, ui, id, slot, s));
         }
-        None => empty_slot(ui.painter(), r, ui.rect_contains_pointer(r), mark, track_tint(t.slot_empty, track.color, TRACK_TINT_EMPTY)),
+        None => empty_slot(
+            ui.painter(),
+            r,
+            ui.rect_contains_pointer(r),
+            mark,
+            crate::glass::slot_fill(track_tint(t.slot_empty, track.color, TRACK_TINT_EMPTY)),
+        ),
     }
     if let Some(send) = &snd {
         egui::Popup::menu(&route_resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
