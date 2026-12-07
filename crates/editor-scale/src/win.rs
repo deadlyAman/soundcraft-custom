@@ -264,6 +264,22 @@ impl ScaledWindow {
         st.follow_visible();
     }
 
+    /// Per-frame service on the main thread: dispatches the pending `WM_TIMER`s (the plugin's own
+    /// timers live on this thread) and flushes the source's paint, which the capture reads.
+    pub fn service(&self) {
+        let st = self.st();
+        crate::frame::pump_timers();
+        // SAFETY: the source is a live window owned by this object.
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::RedrawWindow(
+                Some(st.source),
+                None,
+                None,
+                windows::Win32::Graphics::Gdi::RDW_UPDATENOW | windows::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
+            );
+        }
+    }
+
     /// Whether the frame is shown on screen.
     pub fn is_visible(&self) -> bool {
         self.st().window.is_visible()

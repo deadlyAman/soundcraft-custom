@@ -42,6 +42,17 @@ pub fn default_search_paths() -> Vec<PathBuf> {
         std::env::var_os("COMMONPROGRAMFILES").map(PathBuf::from),
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
     );
+    if Os::current() == Os::Windows {
+        // Also the 64-bit Common Files folder and a VST3 folder beside the executable. Not the
+        // x86 one: its plugins are 32-bit and cannot load here.
+        let mut extra: Vec<PathBuf> = std::env::var_os("COMMONPROGRAMW6432").map(|c| PathBuf::from(c).join("VST3")).into_iter().collect();
+        extra.extend(std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("VST3"))));
+        for p in extra {
+            if !v.contains(&p) {
+                v.push(p);
+            }
+        }
+    }
     if let Some(cp) = std::env::var_os("VST3_PATH") {
         v.extend(std::env::split_paths(&cp).filter(|p| !p.as_os_str().is_empty()));
     }

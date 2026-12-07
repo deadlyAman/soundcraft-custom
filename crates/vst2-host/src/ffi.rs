@@ -588,8 +588,18 @@ impl Shared {
             soundcraft_editor_scale::resize(win.raw(), f64::from(w2), f64::from(h2));
             win.set_native(f64::from(w2), f64::from(h2));
         }
+        // A DPI-aware editor can come out larger than the rect it reports: size the frame to what
+        // the plugin actually made.
+        let reported = self.with(editor_size).flatten().unwrap_or((w, h));
+        let child = soundcraft_editor_scale::child_extent(win.parent());
+        if let Some((cw, ch, _)) = child
+            && (cw > reported.0 || ch > reported.1)
+        {
+            soundcraft_editor_scale::resize(win.raw(), f64::from(cw.max(reported.0)), f64::from(ch.max(reported.1)));
+            win.set_native(f64::from(cw.max(reported.0)), f64::from(ch.max(reported.1)));
+        }
         win.raise();
-        ed.shown = self.with(editor_size).flatten().unwrap_or((w, h));
+        ed.shown = reported;
         log::debug!("vst2 editor {title}: size {w}x{h} before open, {:?} after, body {:?}", ed.shown, win.body_size());
         ed.win = Some(win);
         Ok(())

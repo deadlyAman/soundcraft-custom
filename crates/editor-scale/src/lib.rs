@@ -92,12 +92,12 @@ mod frame;
 mod win;
 
 #[cfg(windows)]
-pub use frame::{HostWindow, app_owner, client_size, resize};
+pub use frame::{HostWindow, app_owner, child_extent, client_size, resize};
 #[cfg(windows)]
 pub use win::ScaledWindow;
 
 #[cfg(not(windows))]
-pub use stub::{HostWindow, ScaledWindow, app_owner, client_size, resize};
+pub use stub::{HostWindow, ScaledWindow, app_owner, child_extent, client_size, resize};
 
 /// Non-Windows stand-ins: editor frames and upscaling are unavailable, so `new` always fails and
 /// the other functions are no-ops.
@@ -112,6 +112,10 @@ mod stub {
     }
     /// No-op.
     pub fn resize(_window: *mut c_void, _w: f64, _h: f64) {}
+    /// Always `None`.
+    pub fn child_extent(_parent: *mut c_void) -> Option<(i32, i32, u32)> {
+        None
+    }
     /// Always `None`.
     pub fn client_size(_window: *mut c_void) -> Option<(f64, f64)> {
         None
@@ -129,6 +133,8 @@ mod stub {
             }
             /// No-op.
             pub fn raise(&self) {}
+            /// No-op.
+            pub fn service(&self) {}
             /// Always false.
             pub fn is_visible(&self) -> bool {
                 false

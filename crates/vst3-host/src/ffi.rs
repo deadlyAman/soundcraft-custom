@@ -542,6 +542,7 @@ impl Bundle {
             active: false,
             processing: false,
             max_frames: 0,
+            process_mode: sv::ProcessModes_::kRealtime as i32,
             sample_rate: 0.0,
             in_params: ComWrapper::new(ParamChanges::new(PARAM_QUEUE_CAP)),
             out_params: ComWrapper::new(ParamChanges::new(PARAM_QUEUE_CAP)),
@@ -1467,6 +1468,8 @@ pub(crate) struct Instance {
     active: bool,
     processing: bool,
     max_frames: usize,
+    /// `kRealtime` or `kOffline`, for `setupProcessing` and every `process` call.
+    process_mode: i32,
     /// The rate `configure` set up, filled into every block's process context.
     sample_rate: f64,
     in_params: ComWrapper<ParamChanges>,
@@ -1645,6 +1648,12 @@ impl Instance {
         self.active
     }
 
+    /// Offline (`kOffline`: no realtime pressure, e.g. a bounce) or realtime processing, from the
+    /// next [`Instance::configure`] on.
+    pub fn set_offline(&mut self, offline: bool) {
+        self.process_mode = if offline { sv::ProcessModes_::kOffline } else { sv::ProcessModes_::kRealtime } as i32;
+    }
+
     fn bus_count(&self, media: sv::MediaTypes, dir: sv::BusDirections) -> i32 {
         // SAFETY: valid component.
         unsafe { self.component.getBusCount(media as sv::MediaType, dir as sv::BusDirection) }.clamp(0, MAX_BUSES)
@@ -1755,12 +1764,8 @@ impl Instance {
             return Err(Vst3Error::Process("plugin cannot process 32-bit float".into()));
         }
         let max = i32::try_from(max_frames).unwrap_or(i32::MAX);
-        let mut setup = sv::ProcessSetup {
-            processMode: sv::ProcessModes_::kRealtime as i32,
-            symbolicSampleSize: sample32,
-            maxSamplesPerBlock: max,
-            sampleRate: sample_rate,
-        };
+        let mut setup =
+            sv::ProcessSetup { processMode: self.process_mode, symbolicSampleSize: sample32, maxSamplesPerBlock: max, sampleRate: sample_rate };
         // SAFETY: valid processor, inactive; `setup` is a valid struct for the call.
         if !ok(unsafe { p.setupProcessing(&mut setup) }) {
             return Err(Vst3Error::Process("setupProcessing failed".into()));
@@ -1858,7 +1863,7 @@ impl Instance {
             None => self.context.projectTimeSamples = project_time,
         }
         let mut data = sv::ProcessData {
-            processMode: sv::ProcessModes_::kRealtime as i32,
+            processMode: self.process_mode,
             symbolicSampleSize: sv::SymbolicSampleSizes_::kSample32 as i32,
             numSamples: i32::try_from(frames).unwrap_or(0),
             numInputs: i32::try_from(inputs.bufs.len()).unwrap_or(0),
@@ -1971,6 +1976,20 @@ impl EditorWindow {
             EditorWindow::Plain(w) => w.raise(),
             EditorWindow::Scaled(s) => s.raise(),
         }
+    }
+
+    /// Per-frame main-thread service: a timer-driven editor's `WM_TIMER`s and the paints they
+    /// invalidate are starved while the transport keeps the message queue busy. Windows only.
+    fn service(&self) {
+        #[cfg(windows)]
+        {
+            match self {
+                EditorWindow::Plain(w) => w.service(),
+                EditorWindow::Scaled(s) => s.service(),
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = self;
     }
 
     fn is_visible(&self) -> bool {
@@ -2251,6 +2270,17 @@ impl EditorLink {
             // SAFETY: valid view; `r` is a live rect for the duration of the call.
             unsafe { view.onSize(&mut r) };
         }
+        // A DPI-aware editor can draw larger than the size it reports: size the frame to the window
+        // the plugin actually made.
+        let child = soundcraft_editor_scale::child_extent(win.parent());
+        if let Some((cw, ch, _)) = child
+            && (f64::from(cw) > size.0 + 1.0 || f64::from(ch) > size.1 + 1.0)
+        {
+            let grown = (f64::from(cw).max(size.0), f64::from(ch).max(size.1));
+            win.set_native_size(grown);
+            frame.set_size(grown);
+            size = grown;
+        }
         win.raise();
         if let Some(old) = g.retired.take() {
             old.close();
@@ -2529,6 +2559,9 @@ impl EditorLink {
         if g.window.as_ref().is_some_and(|w| !w.is_visible()) {
             EditorLink::teardown(&mut g);
             return;
+        }
+        if let Some(w) = g.window.as_ref() {
+            w.service();
         }
         EditorLink::follow_window(&mut g);
         EditorLink::sync_scaled(&mut g);

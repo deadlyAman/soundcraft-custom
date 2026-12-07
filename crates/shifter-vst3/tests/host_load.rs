@@ -13,7 +13,6 @@ fn bundle_dir() -> PathBuf {
         return b.parent().map(Path::to_path_buf).unwrap_or(b);
     }
     let exe = std::env::current_exe().unwrap();
-    let deps = exe.parent().unwrap();
     let lib = if cfg!(windows) {
         "Shifter.dll"
     } else if cfg!(target_os = "macos") {
@@ -21,7 +20,9 @@ fn bundle_dir() -> PathBuf {
     } else {
         "libShifter.so"
     };
-    let built = [deps.join(lib), deps.parent().unwrap().join(lib)].into_iter().find(|p| p.exists()).expect("the Shifter cdylib next to the test");
+    // Next to the test binary (`deps/`) or, with cargo's newer build layout, a few folders up in the
+    // profile folder where the cdylib is written.
+    let built = exe.ancestors().skip(1).take(6).map(|d| d.join(lib)).find(|p| p.exists()).expect("the Shifter cdylib next to the test");
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("shifter-vst3-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (folder, exe_name) = if cfg!(windows) {

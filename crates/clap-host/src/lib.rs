@@ -144,6 +144,7 @@ mod api {
         Some(Vec::new())
     }
     pub fn set_scanned(_list: Vec<ClapDescriptor>) {}
+    pub fn forget_scanned() {}
     pub fn scan() -> Vec<ClapDescriptor> {
         Vec::new()
     }

@@ -158,7 +158,16 @@ pub struct NewInstance {
 /// Creates a plugin (built-in or hosted), restores `state` (if any) and prepares it. Expensive
 /// for third-party plugins: in realtime use, call it on the control thread.
 pub fn create_instance(id: &str, state: Option<&[u8]>, sample_rate: f32, max_block: usize, ch: usize) -> Option<NewInstance> {
+    create_instance_for(id, state, sample_rate, max_block, ch, false)
+}
+
+/// [`create_instance`] for an engine that renders offline (`offline`) or in realtime: the plugin
+/// is told which before it is prepared ([`Plugin::set_offline`]).
+fn create_instance_for(id: &str, state: Option<&[u8]>, sample_rate: f32, max_block: usize, ch: usize, offline: bool) -> Option<NewInstance> {
     let mut plugin = create_plugin(id)?;
+    if offline {
+        plugin.set_offline(true);
+    }
     let refused_state = state.is_some_and(|st| !plugin.load_state(st));
     if refused_state {
         log::warn!("{id}: the plugin did not accept its stored state");
@@ -414,6 +423,8 @@ pub struct MixEngine {
     pub metronome: bool,
     /// Third-party instances come from [`MixEngine::adopt`] instead of being created in `sync`.
     external: bool,
+    /// An offline render: the plugins `sync` creates are told so ([`Plugin::set_offline`]).
+    offline: bool,
     /// Instances handed over by the host, waiting for `sync` to place them.
     adopt: HashMap<(TrackId, usize), PreparedInstance>,
     /// Instances `sync` took out of service, for the host to drop (see [`MixEngine::take_retired`]).
@@ -427,6 +438,7 @@ struct SlotCtx<'a> {
     sr: f32,
     mb: usize,
     external: bool,
+    offline: bool,
     adopt: &'a mut HashMap<(TrackId, usize), PreparedInstance>,
     retired: &'a mut Vec<Box<dyn Plugin>>,
 }
@@ -462,7 +474,7 @@ impl SlotCtx<'_> {
             }
         } else {
             let state = if third { ins.state_bytes() } else { None };
-            create_instance(&ins.plugin, state.as_deref(), self.sr, self.mb, ch).map(|n| n.plugin)
+            create_instance_for(&ins.plugin, state.as_deref(), self.sr, self.mb, ch, self.offline).map(|n| n.plugin)
         }?;
         Some(PluginSlot::new(ins.plugin.clone(), ch, plugin, self.mb))
     }
@@ -495,6 +507,7 @@ impl MixEngine {
             recording: false,
             metronome: false,
             external: false,
+            offline: false,
             adopt: HashMap::new(),
             retired: Vec::new(),
             work: Vec::new(),
@@ -505,6 +518,11 @@ impl MixEngine {
     /// [`MixEngine::adopt`] instead of being created in `sync` (see the crate docs).
     pub fn set_external_instances(&mut self, on: bool) {
         self.external = on;
+    }
+
+    /// Offline render (a bounce): plugins created from now on are told they render offline.
+    pub fn set_offline(&mut self, on: bool) {
+        self.offline = on;
     }
 
     /// Takes instances created off the audio thread; the next render's `sync` places them.
@@ -576,6 +594,40 @@ impl MixEngine {
         self.main.len()
     }
 
+    /// [`MixEngine::reset`], then prepares the hosted plugins again: their own `reset` may keep
+    /// audio (a VST3 processor's only flushes notes), and activating them again clears it.
+    /// Offline only: plugins allocate when they activate.
+    pub(crate) fn reset_and_reprepare(&mut self) {
+        self.reset();
+        let (sr, mb) = (self.sample_rate, self.max_block);
+        for s in self.strips.values_mut() {
+            for p in s.plugins.iter_mut().flatten().chain(s.instrument.as_mut()) {
+                if is_third_party(&p.id) {
+                    p.plugin.prepare(sr, mb, p.ch);
+                }
+            }
+        }
+    }
+
+    /// Main-thread time for every plugin ([`Plugin::idle`]): offline renders give it between
+    /// blocks, the audio thread never does. True when an insert's latency changed. Instruments get
+    /// the time too, but their latency is not part of delay compensation (only inserts' is), so a
+    /// change there cannot move the mix and does not count.
+    pub(crate) fn idle_plugins(&mut self) -> bool {
+        let mut changed = false;
+        for s in self.strips.values_mut() {
+            for p in s.plugins.iter_mut().flatten() {
+                let before = p.plugin.latency();
+                p.plugin.idle();
+                changed |= p.plugin.latency() != before;
+            }
+            if let Some(i) = &mut s.instrument {
+                i.plugin.idle();
+            }
+        }
+        changed
+    }
+
     /// Reset all plugin state (on stop / seek).
     pub fn reset(&mut self) {
         for s in self.strips.values_mut() {
@@ -610,7 +662,8 @@ impl MixEngine {
         if self.main.len() != main_ch {
             self.main = vec![vec![0.0; mb]; main_ch];
         }
-        let mut cx = SlotCtx { sr: self.sample_rate, mb, external: self.external, adopt: &mut self.adopt, retired: &mut self.retired };
+        let mut cx =
+            SlotCtx { sr: self.sample_rate, mb, external: self.external, offline: self.offline, adopt: &mut self.adopt, retired: &mut self.retired };
         let gone: Vec<TrackId> = self.strips.keys().filter(|id| s.track(**id).is_none()).copied().collect();
         for id in gone {
             if let Some(mut st) = self.strips.remove(&id) {
@@ -2326,6 +2379,9 @@ pub fn source_channels(s: &Session, bus: Option<BusId>) -> usize {
     }
 }
 
+/// How many times [`RangeRender`] renders its first block again while a plugin's latency changes.
+const FIRST_BLOCK_TRIES: usize = 4;
+
 /// [`render_range`] or [`render_bus`] of any length, a block at a time.
 pub struct RangeRender {
     eng: MixEngine,
@@ -2341,7 +2397,8 @@ impl RangeRender {
     /// Renders the main mix over `range`, or `bus` when one is named.
     pub fn new(s: &Session, bus: Option<BusId>, range: Range, block: usize) -> Self {
         let nch = source_channels(s, bus);
-        let eng = MixEngine::new(s.sample_rate.as_f64() as f32, block);
+        let mut eng = MixEngine::new(s.sample_rate.as_f64() as f32, block);
+        eng.set_offline(true);
         let tmp = vec![vec![0.0f32; eng.max_block()]; nch];
         let len = if nch == 0 { 0 } else { usize::try_from(range.len().max(0)).unwrap_or(0) };
         RangeRender { eng, bus, tmp, start: range.start, done: 0, total: len, latency: 0 }
@@ -2366,6 +2423,27 @@ impl RangeRender {
         }
         let n = (self.total - self.done).min(self.eng.max_block());
         self.render(s, self.start + self.done as i64, n);
+        // Hosted plugins may only find their latency once they process, and apply it when they
+        // are restarted. If one did on the first block, start over from a clean state, so that
+        // block and the latency trimmed off it line up too. The head trim is the first block's:
+        // a later change (an automated lookahead) moves the alignment from that block on, as in
+        // playback, since the audio before it has already gone out.
+        if self.eng.idle_plugins() && self.done == 0 {
+            // A plugin may settle in more than one step: start over until none changes, a few
+            // times at most.
+            let mut settled = false;
+            for _ in 0..FIRST_BLOCK_TRIES {
+                self.eng.reset_and_reprepare();
+                self.render(s, self.start, n);
+                if !self.eng.idle_plugins() {
+                    settled = true;
+                    break;
+                }
+            }
+            if !settled {
+                log::warn!("a plugin's latency kept changing on the first block; the render may not line up with the timeline");
+            }
+        }
         if self.done == 0 {
             // The first block tells the mix's latency: render that much more and drop the head.
             self.latency = match self.bus {
@@ -3554,6 +3632,110 @@ mod tests {
                 let peak = got.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).map(|(i, _)| i);
                 assert_eq!(peak, Some(100), "{source:?} block {block}");
             }
+        }
+    }
+
+    /// Delays its input by `n` samples from its first block, like a lookahead limiter, but reports
+    /// that latency only after its first block and an `idle`, the way a CLAP plugin applies a new
+    /// latency through a restart.
+    struct LateLatency {
+        inner: Box<dyn Plugin>,
+        n: usize,
+        lines: Vec<std::collections::VecDeque<f32>>,
+        processed: bool,
+        reported: usize,
+    }
+
+    impl LateLatency {
+        fn new(n: usize) -> Self {
+            let mut p = LateLatency { inner: soundcraft_dsp::create("gain").unwrap(), n, lines: Vec::new(), processed: false, reported: 0 };
+            p.prepare(48_000.0, 512, 2);
+            p
+        }
+    }
+
+    impl Plugin for LateLatency {
+        fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+            self.inner.info()
+        }
+        fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+            self.inner.prepare(sr, mb, ch);
+            self.lines = vec![std::iter::repeat_n(0.0, self.n).collect(); ch];
+        }
+        fn reset(&mut self) {
+            self.lines.iter_mut().for_each(|l| l.iter_mut().for_each(|x| *x = 0.0));
+        }
+        fn set_param(&mut self, id: &str, v: f32) -> bool {
+            self.inner.set_param(id, v)
+        }
+        fn param(&self, id: &str) -> Option<f32> {
+            self.inner.param(id)
+        }
+        fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+            for (c, line) in io.iter_mut().zip(&mut self.lines) {
+                for x in c.iter_mut().take(frames) {
+                    line.push_back(*x);
+                    *x = line.pop_front().unwrap();
+                }
+            }
+            self.processed = true;
+        }
+        fn latency(&self) -> usize {
+            self.reported
+        }
+        fn idle(&mut self) {
+            if self.processed {
+                self.reported = self.n;
+            }
+        }
+    }
+
+    /// A hosted insert that reports its latency only after the first block (on a track, or on the
+    /// master, whose latency is read before it processes) still lines up from the first sample.
+    #[test]
+    fn offline_renders_follow_a_latency_reported_after_the_first_block() {
+        for kind in [TrackKind::Audio, TrackKind::Master] {
+            let mut s = Session::default();
+            s.edit.delay_compensation = true;
+            let n = 4096;
+            let mut clicks = vec![0.0f32; n];
+            for at in [100, 3000] {
+                clicks[at] = 0.25;
+            }
+            s.pool.insert(SourceId(902), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![clicks.clone(), clicks] })));
+            let mut tracks = Vec::new();
+            for _ in 0..2 {
+                let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+                let cid = s.new_clip_id();
+                s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(cid, "clicks", SourceId(902), 0, 0, n as i64));
+                tracks.push(t);
+            }
+            let target = if kind == TrackKind::Audio { tracks[0] } else { s.add_track(TrackKind::Master, ChannelFormat::Stereo, None) };
+            s.track_mut(target).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.late"));
+            let render = |s: &Session| {
+                let mut r = RangeRender::new(s, None, Range::new(0, n as i64), 512);
+                r.eng.set_external_instances(true);
+                r.eng.adopt(vec![PreparedInstance {
+                    track: target,
+                    slot: 0,
+                    id: "clap:test.late".into(),
+                    ch: 2,
+                    plugin: Box::new(LateLatency::new(240)),
+                }]);
+                let mut out = vec![Vec::new(); 2];
+                while let Some((chunk, k)) = r.next_block(s) {
+                    for (o, c) in out.iter_mut().zip(chunk) {
+                        o.extend_from_slice(&c[..k]);
+                    }
+                }
+                out
+            };
+            let out = render(&s);
+            assert_eq!(out[0].len(), n);
+            assert_eq!(impulse_at(&out[0]), vec![100, 3000], "{kind:?}: the plugin's 240 samples are compensated from the start");
+            s.track_mut(tracks[1]).unwrap().mixer.phase_invert = true;
+            let out = render(&s);
+            assert!(out.iter().flatten().all(|x| x.abs() < 1e-6), "{kind:?}: the tracks line up");
         }
     }
 

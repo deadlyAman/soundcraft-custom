@@ -34,6 +34,7 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT};
+use windows::Win32::UI::WindowsAndMessaging::GW_CHILD;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, MF_CHECKED, MF_GRAYED, MF_STRING, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu,
 };
@@ -41,12 +42,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DeleteMenu, DestroyWindow, GA_ROOTOWNER, GW_HWNDNEXT, GWL_EXSTYLE, GWLP_USERDATA, GetAncestor,
     GetClassNameW, GetClientRect, GetForegroundWindow, GetParent, GetSystemMenu, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MF_BYCOMMAND, MINMAXINFO, MoveWindow,
-    RegisterClassW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
-    PostMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_MOVE, WM_PAINT, WM_SIZE, WM_SIZING, WM_TIMER, WNDCLASSW, WS_CAPTION,
-    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    PostMessageW, RegisterClassW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_MOVE, WM_PAINT, WM_SIZE, WM_SIZING, WM_TIMER, WNDCLASSW,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, GA_ROOT, HC_ACTION, SetWindowsHookExW, WH_KEYBOARD, WS_EX_TOPMOST, WS_POPUP};
+use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, WM_QUIT};
 use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, SWP_FRAMECHANGED};
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
@@ -579,6 +581,21 @@ impl HostWindow {
         mine(self.top) && unsafe { IsWindowVisible(self.top) }.as_bool()
     }
 
+    /// Per-frame service on the main thread: while the transport plays the app always has a
+    /// repaint pending, and Win32 only synthesizes `WM_TIMER` and `WM_PAINT` when the thread's
+    /// queue runs dry, so a timer-driven editor freezes until Pause. Dispatches the pending timers
+    /// and flushes the paint they invalidated, children included.
+    pub fn service(&self) {
+        if !mine(self.top) {
+            return;
+        }
+        pump_timers();
+        // SAFETY: our live window; ALLCHILDREN reaches the plugin's child windows.
+        unsafe {
+            let _ = RedrawWindow(Some(self.top), None, None, RDW_UPDATENOW | RDW_ALLCHILDREN);
+        }
+    }
+
     /// Destroys the windows.
     pub fn close(self) {
         drop(self);
@@ -674,6 +691,27 @@ impl Drop for HostWindow {
     }
 }
 
+/// Dispatches up to 32 `WM_TIMER`s pending on this thread (main thread only). The cap keeps a timer
+/// that re-arms on every dispatch from starving the frame; leftovers are served next tick. A
+/// timer with a `TIMERPROC` only runs through dispatch.
+pub(crate) fn pump_timers() {
+    let mut msg = MSG::default();
+    for _ in 0..32 {
+        // SAFETY: this thread's own queue; `msg` outlives the calls.
+        unsafe {
+            if !PeekMessageW(&mut msg, None, WM_TIMER, WM_TIMER, PM_REMOVE).as_bool() {
+                break;
+            }
+            if msg.message == WM_QUIT {
+                // `PeekMessageW` returns `WM_QUIT` whatever the filter: repost it with its exit
+                // code so the app's own message loop still sees it, and stop here.
+                PostQuitMessage(msg.wParam.0 as i32);
+                break;
+            }
+            let _ = DispatchMessageW(&msg);
+        }
+    }
+}
 /// Resizes a frame's body (`window` from [`HostWindow::raw`]). No-op for other windows or off
 /// the creating thread.
 pub fn resize(window: *mut c_void, w: f64, h: f64) {
@@ -690,6 +728,21 @@ pub fn resize(window: *mut c_void, w: f64, h: f64) {
     }
     f.programmatic.set(false);
     layout_children(top, f);
+}
+
+/// Size in pixels of the first child window of `parent` (`HostWindow::parent`), plus the DPI the
+/// frame runs at: what a plugin actually made of its editor, which a DPI-aware plugin can make
+/// larger than the size it reports.
+pub fn child_extent(parent: *mut c_void) -> Option<(i32, i32, u32)> {
+    let p = HWND(parent);
+    // SAFETY: plain queries on a handle that may be stale; failures return None.
+    unsafe {
+        let child = GetWindow(p, GW_CHILD).ok()?;
+        let mut r = RECT::default();
+        GetWindowRect(child, &mut r).ok()?;
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        (w > 0 && h > 0).then(|| (w, h, dpi_of(p)))
+    }
 }
 
 /// The body size of a frame (`window` from [`HostWindow::raw`]).

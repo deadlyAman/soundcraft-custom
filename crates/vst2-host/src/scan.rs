@@ -60,6 +60,12 @@ pub fn find_bundles(dirs: &[PathBuf]) -> Vec<PathBuf> {
             walk(d, 0, &mut out, &mut budget);
         }
     }
+    // FL Studio's own wrapper DLLs start FL's engine when loaded and crash it (an FL Studio error
+    // dialog) when FL is not running: never worth probing.
+    out.retain(|p| {
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_ascii_lowercase();
+        !name.starts_with("fl studio vsti") && !name.starts_with("fl studio fx")
+    });
     out.sort();
     out.dedup_by(|a, b| a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()));
     out.truncate(MAX_FILES);

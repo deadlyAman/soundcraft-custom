@@ -27,6 +27,7 @@ use clap_sys::ext::note_ports::{CLAP_EXT_NOTE_PORTS, clap_note_port_info, clap_p
 use clap_sys::ext::params::{
     CLAP_EXT_PARAMS, clap_host_params, clap_param_clear_flags, clap_param_info, clap_param_rescan_flags, clap_plugin_params,
 };
+use clap_sys::ext::render::{CLAP_EXT_RENDER, CLAP_RENDER_OFFLINE, CLAP_RENDER_REALTIME, clap_plugin_render};
 use clap_sys::ext::state::{CLAP_EXT_STATE, clap_host_state, clap_plugin_state};
 use clap_sys::factory::plugin_factory::{CLAP_PLUGIN_FACTORY_ID, clap_plugin_factory};
 use clap_sys::fixedpoint::{CLAP_BEATTIME_FACTOR, CLAP_SECTIME_FACTOR};
@@ -251,6 +252,7 @@ impl Bundle {
             latency: std::ptr::null(),
             notes: std::ptr::null(),
             state_ext: std::ptr::null(),
+            render: std::ptr::null(),
             gui: Arc::new(GuiLink::default()),
             raw: Vec::with_capacity(EVENT_CAP),
             out_params: Vec::with_capacity(EVENT_CAP),
@@ -278,6 +280,7 @@ impl Bundle {
         inst.latency = inst.extension::<clap_plugin_latency>(CLAP_EXT_LATENCY);
         inst.notes = inst.extension::<clap_plugin_note_ports>(CLAP_EXT_NOTE_PORTS);
         inst.state_ext = inst.extension::<clap_plugin_state>(CLAP_EXT_STATE);
+        inst.render = inst.extension::<clap_plugin_render>(CLAP_EXT_RENDER);
         let gui = inst.extension::<clap_plugin_gui>(CLAP_EXT_GUI);
         inst.gui = Arc::new(GuiLink {
             inner: Mutex::new(GuiInner {
@@ -807,6 +810,20 @@ impl EditorWindow {
         }
     }
 
+    /// Per-frame main-thread service: a timer-driven editor's `WM_TIMER`s and the paints they
+    /// invalidate are starved while the transport keeps the message queue busy. Windows only.
+    fn service(&self) {
+        #[cfg(windows)]
+        {
+            match self {
+                EditorWindow::Plain(w) => w.service(),
+                EditorWindow::Scaled(s) => s.service(),
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = self;
+    }
+
     fn is_visible(&self) -> bool {
         match self {
             EditorWindow::Plain(w) => w.is_visible(),
@@ -1272,6 +1289,9 @@ impl GuiLink {
                     unsafe { f(plugin, w, h) };
                 }
             }
+            if let Some(w) = g.window.as_ref() {
+                w.service();
+            }
             if let Some(EditorWindow::Scaled(s)) = g.window.as_mut() {
                 s.pump();
             }
@@ -1412,6 +1432,7 @@ pub(crate) struct Instance {
     latency: *const clap_plugin_latency,
     notes: *const clap_plugin_note_ports,
     state_ext: *const clap_plugin_state,
+    render: *const clap_plugin_render,
     gui: Arc<GuiLink>,
     raw: Vec<RawEvent>,
     /// Parameter values the plugin reported through output events in the current `process`.
@@ -1469,6 +1490,16 @@ impl Instance {
         let stream = clap_istream { ctx: (&mut cursor as *mut ReadCursor<'_>).cast::<c_void>(), read: Some(istream_read) };
         // SAFETY: valid instance; the stream and its cursor live on this frame for the call.
         unsafe { load(self.plugin, &stream) }
+    }
+
+    /// `clap_plugin_render.set`: offline (no realtime pressure) or realtime. `false` without the
+    /// extension or when the plugin can't switch.
+    pub fn set_render_mode(&self, offline: bool) -> bool {
+        // SAFETY: the extension pointer, when non-null, points to a static vtable in the plugin.
+        let Some(set) = (unsafe { self.render.as_ref() }).and_then(|r| r.set) else { return false };
+        let mode = if offline { CLAP_RENDER_OFFLINE } else { CLAP_RENDER_REALTIME };
+        // SAFETY: valid instance, called from the thread that owns it.
+        unsafe { set(self.plugin, mode) }
     }
 
     /// Runs `on_main_thread` if the plugin asked for a callback.

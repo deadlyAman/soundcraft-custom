@@ -56,9 +56,13 @@ mod plugin;
 mod registry;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use plugin::Vst3Plugin;
-#[cfg(not(target_arch = "wasm32"))]
 pub use ffi::quiet_crash_dialogs;
+#[cfg(not(target_arch = "wasm32"))]
+pub use plugin::Vst3Plugin;
+
+/// No crash dialogs to quiet without native plugin hosting.
+#[cfg(target_arch = "wasm32")]
+pub fn quiet_crash_dialogs() {}
 
 use soundcraft_dsp::{Category, Plugin, PluginInfo};
 use std::path::{Path, PathBuf};
@@ -168,6 +172,7 @@ mod api {
         Some(Vec::new())
     }
     pub fn set_scanned(_list: Vec<Vst3Descriptor>) {}
+    pub fn forget_scanned() {}
     pub fn scan() -> Vec<Vst3Descriptor> {
         Vec::new()
     }
