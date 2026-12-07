@@ -104,8 +104,11 @@ fn bounce_then_save_with_closed_stdout_writes_the_wav() {
 
 #[test]
 fn invalid_bounce_destination_still_fails() {
+    // A missing folder is created, so the destination that cannot work sits under a file.
     let dir = temp_dir("bad-bounce");
-    let missing = dir.join("no-such-dir").join("mix.wav");
+    let blocker = dir.join("not-a-folder");
+    std::fs::write(&blocker, b"x").unwrap();
+    let missing = blocker.join("mix.wav");
     let output = bin()
         .arg("run")
         .arg("--bounce")

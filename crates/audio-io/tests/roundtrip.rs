@@ -74,8 +74,12 @@ fn flac_roundtrip_is_lossless_vs_wav() {
         for channels in [1, 2, 6] {
             // Spans several blocks plus a short final block.
             let src = sine(44_100, channels, 4096 * 2 + 17);
-            let wav = encode(&src, &EncodeOptions { format: FileFormat::Wav, bit_depth: depth, dither: false, bwf: None, metadata: None, flac_level: 5 }).unwrap();
-            let flac = encode(&src, &EncodeOptions { format: FileFormat::Flac, bit_depth: depth, dither: false, bwf: None, metadata: None, flac_level: 5 }).unwrap();
+            let wav =
+                encode(&src, &EncodeOptions { format: FileFormat::Wav, bit_depth: depth, dither: false, bwf: None, metadata: None, flac_level: 5 })
+                    .unwrap();
+            let flac =
+                encode(&src, &EncodeOptions { format: FileFormat::Flac, bit_depth: depth, dither: false, bwf: None, metadata: None, flac_level: 5 })
+                    .unwrap();
             assert_eq!(detect_format(&flac, None), FileFormat::Flac);
             let info = probe(&flac, None).unwrap();
             assert_eq!(info.format, FileFormat::Flac);

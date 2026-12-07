@@ -31,6 +31,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("editor-scale", 1),
     ("model", 2),
     ("mix", 3),
+    ("shifter-vst3", 2),
     ("engine", 4),
     ("playback", 4),
     ("automation", 5),
@@ -151,6 +152,8 @@ fn ci() -> Result<(), String> {
     let steps: Vec<(&str, Box<dyn Fn() -> Result<(), String>>)> = vec![
         ("fmt", Box::new(|| cargo(&["fmt", "--all", "--", "--check"]))),
         ("clippy", Box::new(|| cargo(&["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]))),
+        // The Shifter plugin test loads the built cdylib, which `cargo test` alone does not produce.
+        ("build-shifter", Box::new(|| cargo(&["build", "-p", "soundcraft-shifter-vst3"]))),
         ("test", Box::new(|| cargo(&["test", "--workspace"]))),
         ("assets", Box::new(assets)),
         ("layers", Box::new(layers)),

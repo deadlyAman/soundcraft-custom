@@ -1249,7 +1249,7 @@ impl Player {
         _gtx: Sender<Vec<Box<dyn Plugin>>>,
     ) -> Player {
         Player {
-            shared,
+            shared: Arc::clone(&shared),
             fault: Arc::default(),
             tx,
             side,

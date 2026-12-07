@@ -7,7 +7,8 @@ use soundcraft_ui_egui::{Services, SoundApp, dialogs, menus};
 fn harness() -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     // Save As starts in the data folder: use an empty one, not the Documents folder of whoever runs the tests.
-    app.ui.preferences.data_root = std::env::temp_dir().join(format!("soundcraft-save-changes-data-{}", std::process::id())).to_string_lossy().into_owned();
+    app.ui.preferences.data_root =
+        std::env::temp_dir().join(format!("soundcraft-save-changes-data-{}", std::process::id())).to_string_lossy().into_owned();
     Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
         |ui, app: &mut SoundApp| {
             let ctx = ui.ctx().clone();
