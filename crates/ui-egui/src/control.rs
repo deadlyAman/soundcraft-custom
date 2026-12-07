@@ -155,7 +155,8 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             ok(json!({}))
         }
         "ui.tab.switch" | "ui.tab.close" => {
-            let Some(i) = p.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()).filter(|i| *i < app.tab_strip.tabs.len()) else {
+            let Some(i) = p.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()).filter(|i| *i < app.tab_strip.tabs.len())
+            else {
                 return Some(err("index out of range"));
             };
             use crate::tab_strip::TabAction;

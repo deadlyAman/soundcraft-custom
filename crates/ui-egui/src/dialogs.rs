@@ -50,6 +50,8 @@ pub enum Dialog {
     RenameClip { id: ClipId, name: String },
     RenameMarker { id: soundcraft_model::MarkerId, name: String },
     ClearClips { clips: Vec<ClipId>, sources: Vec<SourceId>, message: String },
+    // Clip > Unloop...: the clips `clip.unloop` would take when it opened.
+    Unloop { clips: Vec<ClipId> },
     PathPrompt { cmd: String, title: String, path: String, key: String },
     Number { cmd: String, title: String, key: String, value: f64, suffix: String },
     TempoChange { at: Samples, bpm: f64 }, // from double-clicking the tempo ruler
@@ -85,6 +87,7 @@ impl Dialogs {
             Dialog::RenameClip { .. } => "rename_clip",
             Dialog::RenameMarker { .. } => "rename_marker",
             Dialog::ClearClips { .. } => "clear_clips",
+            Dialog::Unloop { .. } => "unloop",
             Dialog::PathPrompt { .. } => "path",
             Dialog::Number { .. } => "number",
             Dialog::TempoChange { .. } => "tempo_change",
@@ -130,6 +133,11 @@ impl Dialogs {
 
     /// Open the dialog for a command; false when the command has no dialog.
     pub fn open_for_command(&mut self, e: &Engine, id: &str) -> bool {
+        // Unloop with no looped clip opens nothing, so the menu runs the command and shows its error.
+        let unloop_clips = if id == "clip.unloop" { soundcraft_engine::cmd::clip_ids_param(e, &json!({})) } else { Vec::new() };
+        if id == "clip.unloop" && !unloop_clips.iter().any(|&c| soundcraft_engine::cmd::is_looped(e.session(), c)) {
+            return false;
+        }
         self.after_save = None;
         self.project = None;
         let home = default_dir();
@@ -149,6 +157,7 @@ impl Dialogs {
                 let ed = &e.session().edit;
                 return self.open_clear(e, ed.selected_clips.clone(), ed.selected_sources.clone());
             }
+            "clip.unloop" => Dialog::Unloop { clips: unloop_clips },
             "track.new" => {
                 Dialog::NewTracks { count: 1, format: "Mono".into(), kind: "audio".into(), timebase: "samples".into(), name: "Audio".into() }
             }
@@ -233,8 +242,10 @@ impl Dialogs {
 /// When `id` would close a session with unsaved changes, ask first; true when the question is
 /// open instead. A take in progress is stopped first, so it counts as a change.
 pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
-    if !matches!(id, "session.new" | "session.new_from_template" | "session.open" | "session.close" | "session.revert" | "app.quit" | CLOSE_TAB | OPEN_PENDING)
-        || soundcraft_engine::find_command(id).is_some_and(|c| (c.enabled)(&app.engine).is_err())
+    if !matches!(
+        id,
+        "session.new" | "session.new_from_template" | "session.open" | "session.close" | "session.revert" | "app.quit" | CLOSE_TAB | OPEN_PENDING
+    ) || soundcraft_engine::find_command(id).is_some_and(|c| (c.enabled)(&app.engine).is_err())
     {
         return false;
     }
@@ -336,7 +347,13 @@ fn path_dialog(id: &str, home: &str, save_dir: &str, name: &str) -> Option<Dialo
         _ if id.contains("session") => ".scraft",
         _ => "",
     };
-    let path = if importing { format!("{home}/") } else if key == "dir" { format!("{save_dir}/") } else { format!("{save_dir}/{name}{ext}") };
+    let path = if importing {
+        format!("{home}/")
+    } else if key == "dir" {
+        format!("{save_dir}/")
+    } else {
+        format!("{save_dir}/{name}{ext}")
+    };
     let title = format!("{} — {}", spec.menu.last().copied().unwrap_or("File"), spec.label.trim_end_matches("..."));
     Some(Dialog::PathPrompt { cmd: id.into(), title, path, key: key.into() })
 }
@@ -646,6 +663,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         Dialog::RenameClip { .. } => "Rename Clip",
         Dialog::RenameMarker { .. } => "Rename Marker",
         Dialog::ClearClips { .. } => "Clear",
+        Dialog::Unloop { .. } => "Unloop",
         Dialog::PathPrompt { title, .. } | Dialog::Number { title, .. } => title.as_str(),
         Dialog::TempoChange { .. } => "Tempo Change (BPM)",
         Dialog::Spot(_) => "Spot",
@@ -845,6 +863,20 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     if buttons(ui, "Remove", enter) {
                         action = Some(("clip.clear".into(), json!({"clips": clips, "sources": sources, "with_clips": true})));
                     }
+                }
+                Dialog::Unloop { clips } => {
+                    ui.set_max_width(340.0);
+                    ui.label("Remove deletes the loop iterations and keeps the source clip. Flatten keeps each loop iteration as its own clip.");
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Flatten").clicked() {
+                            action = Some(unloop_action(clips, false));
+                        }
+                        // A Flatten click in the same frame as Enter wins.
+                        if buttons(ui, "Remove", enter && action.is_none()) {
+                            action = Some(unloop_action(clips, true));
+                        }
+                    });
                 }
                 Dialog::PathPrompt { cmd, path, key, .. } => {
                     if let Some(project) = app.dialogs.project.as_mut().filter(|_| cmd.starts_with("session.save")) {
@@ -1127,6 +1159,11 @@ fn name_field(ui: &mut egui::Ui, name: &mut String) {
     }
 }
 
+/// The command the Unloop dialog runs: Remove (`remove`) or Flatten.
+fn unloop_action(clips: &[ClipId], remove: bool) -> (String, Value) {
+    ("clip.unloop".into(), json!({"clips": clips, "mode": if remove { "remove" } else { "flatten" }}))
+}
+
 /// The command the tempo-change dialog runs on OK.
 fn tempo_change_action(at: Samples, bpm: f64) -> (String, Value) {
     ("event.tempo".into(), json!({"bpm": bpm, "at": at}))
@@ -1266,7 +1303,8 @@ mod tests {
     #[test]
     fn saves_templates_and_exports_start_in_the_data_folder() {
         let e = soundcraft_engine::demo::demo_engine();
-        let prefs = crate::preferences::Prefs { data_root: "D:/data/Soundcraft".into(), default_projects_dir: "C:/Desktop/Old".into(), ..Default::default() };
+        let prefs =
+            crate::preferences::Prefs { data_root: "D:/data/Soundcraft".into(), default_projects_dir: "C:/Desktop/Old".into(), ..Default::default() };
         let mut d = Dialogs { project_defaults: crate::preferences::ProjectDefaults::from_prefs(&prefs), ..Dialogs::default() };
         let path = |d: &Dialogs| match &d.open {
             Some(Dialog::PathPrompt { path, .. }) => path.replace('\\', "/"),

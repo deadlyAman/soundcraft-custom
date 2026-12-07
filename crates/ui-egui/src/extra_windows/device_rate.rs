@@ -42,30 +42,26 @@ fn report_device(app: &mut SoundApp, ctx: &egui::Context, start_scan: bool) {
 fn ask(app: &mut SoundApp, ctx: &egui::Context, session: u32, device: u32, can_switch: bool) {
     let mut choice = None;
     let st = &mut app.extra.device_rate;
-    egui::Window::new("Session Sample Rate")
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .show(ctx, |ui| {
-            ui.label(format!("This session is at {} kHz, but the audio device runs at {} kHz.", khz(session), khz(device)));
-            if can_switch {
-                ui.label(format!("Switch the device to {} kHz so the session plays without resampling?", khz(session)));
-                ui.checkbox(&mut st.always, "Always do this (change it in Preferences › Audio)");
-                ui.horizontal(|ui| {
-                    if ui.button(format!("Switch to {} kHz", khz(session))).clicked() {
-                        choice = Some(RateChoice::Switch);
-                    }
-                    if ui.button(format!("Keep {} kHz", khz(device))).clicked() {
-                        choice = Some(RateChoice::Keep);
-                    }
-                });
-            } else {
-                ui.label(format!("The device does not support {} kHz, so the session is resampled to {} kHz.", khz(session), khz(device)));
+    egui::Window::new("Session Sample Rate").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        ui.label(format!("This session is at {} kHz, but the audio device runs at {} kHz.", khz(session), khz(device)));
+        if can_switch {
+            ui.label(format!("Switch the device to {} kHz so the session plays without resampling?", khz(session)));
+            ui.checkbox(&mut st.always, "Always do this (change it in Preferences › Audio)");
+            ui.horizontal(|ui| {
+                if ui.button(format!("Switch to {} kHz", khz(session))).clicked() {
+                    choice = Some(RateChoice::Switch);
+                }
                 if ui.button(format!("Keep {} kHz", khz(device))).clicked() {
                     choice = Some(RateChoice::Keep);
                 }
+            });
+        } else {
+            ui.label(format!("The device does not support {} kHz, so the session is resampled to {} kHz.", khz(session), khz(device)));
+            if ui.button(format!("Keep {} kHz", khz(device))).clicked() {
+                choice = Some(RateChoice::Keep);
             }
-        });
+        }
+    });
     let Some(choice) = choice else { return };
     st.answer = Some(choice);
     if std::mem::take(&mut st.always) && can_switch {

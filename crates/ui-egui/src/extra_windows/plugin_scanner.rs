@@ -223,7 +223,10 @@ pub fn window(app: &mut SoundApp, ctx: &egui::Context) {
             if ui.add_enabled(idle, egui::Button::new("Scan for New Plugins")).on_hover_text("Only new, changed and removed plugin files").clicked() {
                 s.start_scan(false);
             }
-            if ui.add_enabled(idle, egui::Button::new("Full Rescan")).on_hover_text("Load every plugin file again, including ones that failed").clicked()
+            if ui
+                .add_enabled(idle, egui::Button::new("Full Rescan"))
+                .on_hover_text("Load every plugin file again, including ones that failed")
+                .clicked()
             {
                 s.start_scan(true);
             }

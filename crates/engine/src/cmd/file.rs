@@ -50,6 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let mut s = e.session().clone();
             for t in &mut s.tracks { for pl in &mut t.playlists { pl.clips.clear() } }
             s.sources.clear();
+            s.room_tone = None;
             s.videos.clear();
             let text = s.to_json().map_err(|err| EngineError::Io(err.to_string()))?;
             if cfg!(target_arch = "wasm32") {
@@ -349,7 +350,14 @@ pub fn bounce_job(e: &Engine, p: &Value) -> Result<crate::io::Bounce> {
         Some("32") | Some("32f") => soundcraft_audio_io::BitDepth::Float32,
         _ => soundcraft_audio_io::BitDepth::Int24,
     };
-    let opts = soundcraft_audio_io::EncodeOptions { format, bit_depth, dither: bool_or(p, "dither", true), bwf: None, metadata, flac_level: flac_level_param(p) };
+    let opts = soundcraft_audio_io::EncodeOptions {
+        format,
+        bit_depth,
+        dither: bool_or(p, "dither", true),
+        bwf: None,
+        metadata,
+        flac_level: flac_level_param(p),
+    };
     crate::io::Bounce::new(e.session_arc(), target, r, &opts, bus, normalize, fold)
 }
 

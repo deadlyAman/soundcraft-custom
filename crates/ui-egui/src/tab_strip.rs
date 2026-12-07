@@ -299,7 +299,8 @@ mod tests {
         let mut s = strip(3);
         let click = |y: f32| {
             let p = pos2(60.0, y);
-            let button = |pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            let button =
+                |pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
             vec![egui::Event::PointerMoved(p), button(true), button(false)]
         };
         let ctx = context();

@@ -13,6 +13,7 @@ use std::time::Duration;
 
 /// The latest release of the repository this build is published from.
 const RELEASES_API: &str = "https://api.github.com/repos/deadlyAman/soundcraft-custom/releases/latest";
+#[cfg(not(target_arch = "wasm32"))]
 const USER_AGENT: &str = concat!("SoundCraft/", env!("CARGO_PKG_VERSION"));
 
 /// A release's Windows installer.
@@ -130,6 +131,12 @@ fn suffix_newer(r: &[String], c: &[String]) -> bool {
     r.len() > c.len()
 }
 
+#[cfg(target_arch = "wasm32")]
+fn fetch(_url: &str) -> Result<String, String> {
+    Err("updates are not checked in the browser".into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn fetch(url: &str) -> Result<String, String> {
     ureq::get(url)
         .set("User-Agent", USER_AGENT)
@@ -142,6 +149,13 @@ fn fetch(url: &str) -> Result<String, String> {
 }
 
 /// Downloads the installer into a folder of its own in the temp dir.
+#[cfg(target_arch = "wasm32")]
+fn download(_installer: &Installer) -> Result<PathBuf, String> {
+    Err("updates are not installed in the browser".into())
+}
+
+/// Downloads the installer into a folder of its own in the temp dir.
+#[cfg(not(target_arch = "wasm32"))]
 fn download(installer: &Installer) -> Result<PathBuf, String> {
     let name = Path::new(&installer.name).file_name().ok_or("the installer has no file name")?;
     let dir = std::env::temp_dir().join("soundcraft-update");

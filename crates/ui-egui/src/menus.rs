@@ -159,6 +159,7 @@ pub const AUDIOSUITE: &[(&str, &str)] = &[
 /// Commands that open a dialog when invoked from a menu (programmatic calls never do).
 const DIALOG_COMMANDS: &[&str] = &[
     "clip.clear",
+    "clip.unloop",
     "track.new",
     "file.bounce_mix",
     "session.new",
@@ -218,6 +219,14 @@ pub fn tree() -> Vec<MenuNode> {
         let at = clip.children.iter().position(|n| n.label == "Identify Sync Point").map_or(clip.children.len(), |i| i + 1);
         clip.children.insert(at, MenuNode { label: "Remove Sync Point".into(), path: "Clip > Remove Sync Point".into(), children: Vec::new() });
     }
+    // Not in the incumbent catalog: room tone fills gaps left by edits (and by Strip Silence) with
+    // recorded silence, so it sits right under Strip Silence.
+    if let Some(edit) = roots.iter_mut().find(|n| n.label == "Edit") {
+        let at = edit.children.iter().position(|n| n.label == "Strip Silence").map_or(edit.children.len(), |i| i + 1);
+        let leaf = |label: &str| MenuNode { label: label.into(), path: format!("Edit > Room Tone > {label}"), children: Vec::new() };
+        let children = vec![leaf("Set Room Tone"), leaf("Fill Gaps with Room Tone"), leaf("Clear Room Tone")];
+        edit.children.insert(at, MenuNode { label: "Room Tone".into(), path: "Edit > Room Tone".into(), children });
+    }
     // Not in the incumbent catalog, but the only UI path to an empty MIDI clip (#282).
     // It creates a clip rather than acting on the selected ones, so it leads the Clip menu.
     insert_path(&mut roots, "Clip > New MIDI Clip");
@@ -244,10 +253,9 @@ pub fn tree() -> Vec<MenuNode> {
     }
     // Ours, not in the incumbent catalog: (menu, item to follow, label). Each label is its command's
     // own label, so `implemented_by` resolves the command without an alias.
-    for (menu, after, label) in [
-        ("File", "Save Session Copy In...", "Collect All Audio into Audio Files"),
-        ("Track", "Duplicate...", "Show Lanes with Automation"),
-    ] {
+    for (menu, after, label) in
+        [("File", "Save Session Copy In...", "Collect All Audio into Audio Files"), ("Track", "Duplicate...", "Show Lanes with Automation")]
+    {
         if let Some(m) = roots.iter_mut().find(|n| n.label == menu) {
             let at = m.children.iter().position(|n| n.label == after).map_or(m.children.len(), |i| i + 1);
             m.children.insert(at, MenuNode { label: label.into(), path: format!("{menu} > {label}"), children: Vec::new() });

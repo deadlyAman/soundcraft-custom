@@ -313,6 +313,29 @@ impl Default for EditState {
     }
 }
 
+/// A window of an audio source that fills gaps with background noise instead of digital silence.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RoomTone {
+    pub source: SourceId,
+    pub offset: Samples,
+    pub length: Samples,
+    #[serde(default)]
+    pub gain_db: f32,
+}
+
+impl RoomTone {
+    /// The window cut to a source of `frames` frames; `None` when nothing is left.
+    pub fn sanitized(mut self, frames: u64) -> Option<Self> {
+        let frames = Samples::try_from(frames).unwrap_or(Samples::MAX);
+        self.offset = self.offset.max(0);
+        if !self.gain_db.is_finite() {
+            self.gain_db = 0.0;
+        }
+        self.length = self.length.min(frames.saturating_sub(self.offset));
+        (self.length > 0).then_some(self)
+    }
+}
+
 /// The document.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Session {
@@ -343,6 +366,9 @@ pub struct Session {
     /// Performance). Independent of undo so a restore survives later edits.
     #[serde(default)]
     pub midi_originals: std::collections::BTreeMap<u64, soundcraft_midi::Sequence>,
+    /// Recorded room tone used to fill gaps (Edit > Room Tone).
+    #[serde(default)]
+    pub room_tone: Option<RoomTone>,
     #[serde(skip)]
     pub pool: SourcePool,
     /// The folder relative source paths point into: where the session was opened or last saved.
@@ -380,6 +406,7 @@ impl Session {
             next_id: 1,
             comments: String::new(),
             midi_originals: std::collections::BTreeMap::new(),
+            room_tone: None,
             pool: SourcePool::default(),
             folder: None,
         };

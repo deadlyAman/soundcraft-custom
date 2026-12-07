@@ -55,6 +55,10 @@ fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
         pl.clips.retain(|c| !gone.contains(&c.id));
     }
     s.sources.retain(|f| !sources.contains(&f.id));
+    // The room tone plays one of the removed files: nothing is left for it to play.
+    if s.room_tone.is_some_and(|t| sources.contains(&t.source)) {
+        s.room_tone = None;
+    }
     for f in &sources {
         s.pool.remove(*f);
     }

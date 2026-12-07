@@ -53,16 +53,8 @@ pub fn stock_plugin(name: &str, data: &[u8]) -> Option<(&'static str, BTreeMap<S
 
 /// Whether `name` is a Pro Tools plugin [`stock_plugin`] can stand in for.
 pub fn is_stock(name: &str) -> bool {
-    matches!(
-        name,
-        "EQ3 7-Band"
-            | "EQ3 1-Band"
-            | "Dyn3 Compressor/Limiter"
-            | "Dyn3 Expander/Gate"
-            | "Dyn3 De-Esser"
-    )
+    matches!(name, "EQ3 7-Band" | "EQ3 1-Band" | "Dyn3 Compressor/Limiter" | "Dyn3 Expander/Gate" | "Dyn3 De-Esser")
 }
-
 
 #[allow(clippy::cast_possible_truncation)]
 fn put(out: &mut BTreeMap<String, f32>, id: &str, value: f64, lo: f32, hi: f32) {
@@ -283,5 +275,4 @@ mod tests {
         assert_eq!(p["hold"], 50.0);
         assert_eq!(p["release"], 50.0);
     }
-
 }

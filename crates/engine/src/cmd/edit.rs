@@ -1079,11 +1079,15 @@ fn move_to_adjacent_track(e: &mut Engine, p: &Value) -> Result<Value> {
         // Moving never covers another clip: a track with a clip where the moved ones would land
         // is passed over for the next one with room.
         let moving: Vec<(Samples, Samples)> = t.clips().iter().filter(|c| ids.contains(&c.id)).map(|c| (c.start, c.end())).collect();
-        let room =
-            |d: &&&soundcraft_model::Track| !d.clips().iter().any(|c| !ids.contains(&c.id) && moving.iter().any(|&(a, b)| c.start < b && a < c.end()));
+        let room = |d: &&&soundcraft_model::Track| {
+            !d.clips().iter().any(|c| !ids.contains(&c.id) && moving.iter().any(|&(a, b)| c.start < b && a < c.end()))
+        };
         let to = if down { rows.iter().skip(at + 1).filter(fits).find(room) } else { rows.iter().take(at).rev().filter(fits).find(room) };
         let to = to.ok_or_else(|| {
-            bad(ID, format!("no track {} “{}” with room for its clips (moving never covers another clip)", if down { "below" } else { "above" }, t.name))
+            bad(
+                ID,
+                format!("no track {} “{}” with room for its clips (moving never covers another clip)", if down { "below" } else { "above" }, t.name),
+            )
         })?;
         dest.push((t.id, to.id));
     }
