@@ -1310,8 +1310,14 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
                 continue;
             }
         }
-        let opts =
-            EncodeOptions { format: FileFormat::Wav, bit_depth: soundcraft_audio_io::BitDepth::Float32, dither: false, bwf: None, metadata: None, flac_level: 5 };
+        let opts = EncodeOptions {
+            format: FileFormat::Wav,
+            bit_depth: soundcraft_audio_io::BitDepth::Float32,
+            dither: false,
+            bwf: None,
+            metadata: None,
+            flac_level: 5,
+        };
         let bytes = soundcraft_audio_io::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
         let (name, new) = store_wav(&audio_dir, &stem, &bytes)?;
         src.path = format!("Audio Files/{name}");
@@ -1491,7 +1497,8 @@ fn copy_into(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> Result<String> 
 
 /// Open a `.scraft` session and decode its audio files (missing files are reported, not fatal).
 pub fn open_session(e: &mut Engine, path: &str) -> Result<Vec<String>> {
-    if Path::new(path).extension().is_some_and(|x| x.eq_ignore_ascii_case("ptx")) {
+    // `.ptf` too: its header says why when it can't be read.
+    if Path::new(path).extension().is_some_and(|x| x.eq_ignore_ascii_case("ptx") || x.eq_ignore_ascii_case("ptf")) {
         return crate::ptx::open_ptx(e, path);
     }
     if Path::new(path).extension().is_some_and(|x| x.eq_ignore_ascii_case("flp")) {
@@ -1537,7 +1544,7 @@ pub struct Opened {
 /// it can run on a worker thread. `progress` counts the audio files decoded.
 pub fn load_session_file(path: &str, progress: &Arc<OpenProgress>) -> Result<Opened> {
     let ext = Path::new(path).extension();
-    let import = ext.is_some_and(|x| x.eq_ignore_ascii_case("ptx") || x.eq_ignore_ascii_case("flp"));
+    let import = ext.is_some_and(|x| ["ptx", "ptf", "flp"].iter().any(|k| x.eq_ignore_ascii_case(k)));
     if !import {
         return load_linked(path, Path::new(path), progress);
     }
@@ -1546,13 +1553,21 @@ pub fn load_session_file(path: &str, progress: &Arc<OpenProgress>) -> Result<Ope
     // are the most there can be (FL Studio samples live anywhere: no total).
     let started = std::time::Instant::now();
     let folder = Path::new(path).parent().map(Path::to_path_buf).unwrap_or_default();
-    progress.total.store(if ext.is_some_and(|x| x.eq_ignore_ascii_case("ptx")) { list_dir(&folder.join("Audio Files")).len() } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+    progress.total.store(
+        if ext.is_some_and(|x| x.eq_ignore_ascii_case("ptx")) { list_dir(&folder.join("Audio Files")).len() } else { 0 },
+        std::sync::atomic::Ordering::Relaxed,
+    );
     IMPORT_PROGRESS.with(|p| *p.borrow_mut() = Some(Arc::clone(progress)));
     let mut scratch = Engine::new(Session::default());
     let imported = open_session(&mut scratch, path);
     IMPORT_PROGRESS.with(|p| *p.borrow_mut() = None);
     let missing = imported?;
-    log::info!("import read: {path}: {} audio files ({} missing) in {} ms", progress.done.load(std::sync::atomic::Ordering::Relaxed), missing.len(), started.elapsed().as_millis());
+    log::info!(
+        "import read: {path}: {} audio files ({} missing) in {} ms",
+        progress.done.load(std::sync::atomic::Ordering::Relaxed),
+        missing.len(),
+        started.elapsed().as_millis()
+    );
     Ok(Opened {
         session: scratch.session().clone(),
         path: scratch.path.take(),
@@ -1599,7 +1614,13 @@ fn load_linked(path: &str, links: &Path, progress: &Arc<OpenProgress>) -> Result
     }
     missing.extend(relink_videos(&mut s, links));
     s.folder = Some(dir);
-    log::info!("session read: {path}: {} sources ({} distinct files, {} missing) in {} ms", s.sources.len(), files.len(), missing.len(), started.elapsed().as_millis());
+    log::info!(
+        "session read: {path}: {} sources ({} distinct files, {} missing) in {} ms",
+        s.sources.len(),
+        files.len(),
+        missing.len(),
+        started.elapsed().as_millis()
+    );
     let messages = missing.iter().map(|m| format!("missing media: {m}")).collect();
     Ok(Opened { session: s, path: Some(path.to_string()), missing, missing_plugins: Vec::new(), messages })
 }
@@ -1719,8 +1740,14 @@ pub fn session_bundle(session: &Session) -> Result<(Vec<u8>, Session)> {
             target = format!("Audio Files/{base}_{k:02}.wav");
             k += 1;
         }
-        let opts_wav =
-            EncodeOptions { format: FileFormat::Wav, bit_depth: soundcraft_audio_io::BitDepth::Float32, dither: false, bwf: None, metadata: None, flac_level: 5 };
+        let opts_wav = EncodeOptions {
+            format: FileFormat::Wav,
+            bit_depth: soundcraft_audio_io::BitDepth::Float32,
+            dither: false,
+            bwf: None,
+            metadata: None,
+            flac_level: 5,
+        };
         let bytes = soundcraft_audio_io::encode(&audio.buffer, &opts_wav).map_err(|err| EngineError::Io(err.to_string()))?;
         w.start_file(target.as_str(), opts).map_err(zerr)?;
         w.write_all(&bytes).map_err(ioerr)?;
@@ -2129,7 +2156,10 @@ mod save_tests {
             assert_eq!(old.path, new.path);
             assert_eq!(old.messages, new.messages);
             assert_eq!(old.session().to_json().unwrap(), new.session().to_json().unwrap());
-            assert_eq!(old.session().sources.iter().filter(|x| old.session().pool.get(x.id).is_some()).count(), new.session().sources.iter().filter(|x| new.session().pool.get(x.id).is_some()).count());
+            assert_eq!(
+                old.session().sources.iter().filter(|x| old.session().pool.get(x.id).is_some()).count(),
+                new.session().sources.iter().filter(|x| new.session().pool.get(x.id).is_some()).count()
+            );
             assert_eq!(progress.done.load(std::sync::atomic::Ordering::Relaxed), progress.total.load(std::sync::atomic::Ordering::Relaxed));
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -2206,7 +2236,8 @@ mod save_tests {
         save_session(&mut missing, &path("B/Moved.scraft")).unwrap();
         let mut r = Engine::default();
         // Compared as paths: Windows writes the stored name with `/`, the join with `\`.
-        let missing_files: Vec<std::path::PathBuf> = open_session(&mut r, &path("B/Moved.scraft")).unwrap().iter().map(std::path::PathBuf::from).collect();
+        let missing_files: Vec<std::path::PathBuf> =
+            open_session(&mut r, &path("B/Moved.scraft")).unwrap().iter().map(std::path::PathBuf::from).collect();
         assert_eq!(missing_files, vec![dir.join("A").join("Audio Files").join("Audio 1_02.wav")]);
         let _ = std::fs::remove_dir_all(&dir);
     }

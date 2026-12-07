@@ -12,7 +12,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 /// The latest release of the repository this build is published from.
-const RELEASES_API: &str = "https://api.github.com/repos/DeadlyGoonman/soundcraft-custom/releases/latest";
+const RELEASES_API: &str = "https://api.github.com/repos/deadlyAman/soundcraft-custom/releases/latest";
 const USER_AGENT: &str = concat!("SoundCraft/", env!("CARGO_PKG_VERSION"));
 
 /// A release's Windows installer.

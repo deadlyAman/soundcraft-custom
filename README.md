@@ -25,7 +25,7 @@
 <p align="center">
   <a href="https://github.com/storytold/soundcraft"><b>Upstream: storytold/soundcraft</b></a> ·
   <a href="#this-fork">This fork's changes</a> ·
-  <a href="https://github.com/DeadlyGoonman/soundcraft-custom/releases/latest"><b>Download for Windows</b></a>
+  <a href="https://github.com/deadlyAman/soundcraft-custom/releases/latest"><b>Download for Windows</b></a>
 </p>
 
 <p align="center">
@@ -36,7 +36,7 @@
 
 ## This fork
 
-**[DeadlyGoonman/soundcraft-custom](https://github.com/DeadlyGoonman/soundcraft-custom)** — a personal, independently
+**[DeadlyGoonman/soundcraft-custom](https://github.com/deadlyAman/soundcraft-custom)** — a personal, independently
 maintained fork of upstream SoundCraft, not affiliated with or endorsed by the ArtCraft team. Prompted and directed
 end-to-end by **[DeadlyGoonman](https://github.com/DeadlyGoonman)**; every change below — design, code and tests —
 was written by **Claude** (Anthropic's Claude Code). **This fork's changes are 100% AI-generated.**
@@ -190,7 +190,7 @@ where things are.
 
 ## Getting started
 
-Download a build from the [releases page](https://github.com/DeadlyGoonman/soundcraft-custom/releases), or build
+Download a build from the [releases page](https://github.com/deadlyAman/soundcraft-custom/releases), or build
 from source with Rust 1.95 or later for the desktop/web UI (the core workspace's declared
 minimum remains Rust 1.90):
 
@@ -308,10 +308,10 @@ very welcome, in the issues or on Discord.
 ## Downloads
 
 <p align="center">
-  <a href="https://github.com/DeadlyGoonman/soundcraft-custom/releases/latest"><img alt="Download for Windows" src="https://img.shields.io/badge/%E2%AC%87%20Download%20for%20Windows-latest%20release-0b7385?style=for-the-badge"></a>
+  <a href="https://github.com/deadlyAman/soundcraft-custom/releases/latest"><img alt="Download for Windows" src="https://img.shields.io/badge/%E2%AC%87%20Download%20for%20Windows-latest%20release-0b7385?style=for-the-badge"></a>
 </p>
 
-**Download SoundCraft** from GitHub: the [latest release](https://github.com/DeadlyGoonman/soundcraft-custom/releases/latest) has the build listed below (this fork ships Windows x64), and [all releases](https://github.com/DeadlyGoonman/soundcraft-custom/releases) have earlier versions and their notes. `<ver>` in the file names is the version number, and `SHA256SUMS.txt` lists a checksum for every file.
+**Download SoundCraft** from GitHub: the [latest release](https://github.com/deadlyAman/soundcraft-custom/releases/latest) has the build listed below (this fork ships Windows x64), and [all releases](https://github.com/deadlyAman/soundcraft-custom/releases) have earlier versions and their notes. `<ver>` in the file names is the version number, and `SHA256SUMS.txt` lists a checksum for every file.
 
 ### Windows
 
@@ -408,7 +408,7 @@ The ArtCraft name, wordmark and logos are trademarks of the ArtCraft Team and ar
 fork.
 
 <p align="center">
-  <sub>This fork (<a href="https://github.com/DeadlyGoonman/soundcraft-custom">DeadlyGoonman/soundcraft-custom</a>)
+  <sub>This fork (<a href="https://github.com/deadlyAman/soundcraft-custom">DeadlyGoonman/soundcraft-custom</a>)
   is prompted and directed by <a href="https://github.com/DeadlyGoonman">DeadlyGoonman</a>; its changes were written
   end-to-end by Claude (Anthropic's Claude Code) and are 100% AI-generated.</sub>
 </p>

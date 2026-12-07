@@ -3,8 +3,8 @@
 //! an aux listens to), and the session tempo. No automation yet.
 //!
 //! The file past its first 4096 bytes is XORed block by block (4096-byte blocks, key = block
-//! index times a per-file step). Its contents are nested blocks: `0x5a`, u16, u32 length, u16
-//! type, payload. Clip definitions (type 0x2628, in index order) hold a name and a stretch of one
+//! index times a per-file step). Its contents are nested blocks: `0x5a`, u16 version, u32 length,
+//! u16 type, payload ([`crate::ptx_blocks`] checks the header and walks them once). Clip definitions (type 0x2628, in index order) hold a name and a stretch of one
 //! audio file; placements (type 0x104f) put a clip index at a sample position, under the name
 //! block (type 0x1052) of their playlist.
 //!
@@ -18,20 +18,17 @@
 //! switch and the manual tempo sit differs (see [`Profile::tempo_source`]).
 
 use crate::io::{add_source, file_found, read_file};
+use crate::ptx_blocks::{Blocks, Bytes};
+use crate::ptx_session::media::{CLIP_DEF, CLIP_ENTRY, CLIP_LIST};
+use crate::ptx_session::playlists::{PLACEMENT, PLAYLIST};
+use crate::ptx_session::{media, playlists, tracks};
 use crate::{Engine, EngineError, Result};
 use soundcraft_model::{BusId, ChannelFormat, Clip, Route, SendSlot, Session, SourceId, TrackId, TrackKind};
 use soundcraft_time::{SampleRate, Samples};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 const PLAIN: usize = 4096;
-const CLIP_DEF: u16 = 0x2628;
-/// The audio file list: folder and file names, each file's name followed by its type
-/// ([`FILE_TYPES`]); clips index the files in the order they appear.
-const FILE_LIST: u16 = 0x1004;
-const FILE_TYPES: [&[u8; 4]; 4] = [b"EVAW", b"FFIA", b"WAVE", b"AIFF"];
-const NAME: u16 = 0x1052;
-const PLACEMENT: u16 = 0x104f;
 /// One per track, in track order: the name of the playlist the track plays.
 const ACTIVE: u16 = 0x210b;
 /// In the session header, one per track in track order (the list comes twice): u16 track type
@@ -45,8 +42,10 @@ const RULERS: [&str; 5] = ["Tempo", "Meter", "Key Signature", "Chord Symbols", "
 const PLUGIN: u16 = 0x1017;
 /// One per track, in track order: its inserts.
 const TRACK_INSERTS: u16 = 0x2627;
-/// An insert: plugin index (0x2626 child) and slot (0x2613 child).
+/// An insert: plugin index ([`INSERT_PLUGIN`] child) and slot ([`INSERT_PLACE`] child).
 const INSERT: u16 = 0x2615;
+const INSERT_PLUGIN: u16 = 0x2626;
+const INSERT_PLACE: u16 = 0x2613;
 /// A plugin's settings chunk inside an insert: u32 version, u32 length, then the bytes.
 const CHUNK: u16 = 0x1038;
 /// An insert slot: the [`INSERT`], then its [`PLUGIN_AUTOMATION`].
@@ -138,13 +137,16 @@ pub struct MissingPlugin {
 
 /// Reads each track's playlist and type (2 aux, 5 master, else audio) from one place in the
 /// session, in track order. Takes the decoded session and how many tracks it has.
-type TrackList = fn(&[u8], usize) -> Vec<(String, u8)>;
+type TrackList = for<'a> fn(&Blocks<'a>, usize) -> Vec<Listed<'a>>;
+/// A listed track: the playlist it plays, its type, and its entry's bytes after the name (they
+/// hold the track's ids).
+type Listed<'a> = (String, u8, &'a [u8]);
 /// Reads each track's routing, in track order.
-type RouteList = fn(&[u8]) -> Vec<PtxRoute>;
+type RouteList = fn(&Blocks, &[Option<usize>]) -> Vec<PtxRoute>;
 /// Reads the plugins on tracks' inserts, given the playlist each track plays.
-type InsertList = fn(&[u8], &[String]) -> Vec<PtxInsert>;
+type InsertList = fn(&Blocks, &[String], &[Option<usize>]) -> Vec<PtxInsert>;
 /// Reads the session's tempo: the ruler, the manual tempo and which of them plays.
-type TempoRead = fn(&[u8]) -> PtxTempo;
+type TempoRead = fn(&Blocks) -> PtxTempo;
 
 /// How a session is read, by the Pro Tools version family that saved it. A family is one entry
 /// here; what it reads differently is in the methods below (one per source of track order and
@@ -260,27 +262,28 @@ pub fn pt_version(b: &[u8]) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The listed track in the block at `i` whose playlist name starts at `name`.
+fn listed<'a>(d: &Blocks<'a>, i: usize, name: usize, kind: u8) -> Option<Listed<'a>> {
+    let b = d.upto(i);
+    let (playlist, end) = b.name(name)?;
+    Some((playlist, kind, b.b.get(end..)?))
+}
+
 /// Modern: the playlist list, one per track (the byte before the name is the track type).
-fn playlist_list(b: &[u8], _count: usize) -> Vec<(String, u8)> {
-    blocks(b, ACTIVE).into_iter().filter_map(|i| Some((name_at(b, i + 13)?.0, *b.get(i + 12)?))).collect()
+fn playlist_list<'a>(d: &Blocks<'a>, _count: usize) -> Vec<Listed<'a>> {
+    d.of(ACTIVE).iter().filter_map(|&i| listed(d, i, i + 13, d.upto(i).byte(i + 12)?)).collect()
 }
 
 /// The session header lists each track's playlist and type, in track order (twice). Tracks are
 /// often not named after the playlist they play (duplicated, renamed, or playing another take).
-fn header_tracks(b: &[u8], count: usize) -> Vec<(String, u8)> {
-    blocks(b, HEADER_TRACK).into_iter().take(count).filter_map(|i| Some((name_at(b, i + 11)?.0, *b.get(i + 9)?))).collect()
+fn header_tracks<'a>(d: &Blocks<'a>, count: usize) -> Vec<Listed<'a>> {
+    d.of(HEADER_TRACK).iter().take(count).filter_map(|&i| listed(d, i, i + 11, d.upto(i).byte(i + 9)?)).collect()
 }
 
 /// The track list carries the names, and a Pro Tools track is usually named after the playlist
 /// it plays. The rulers come first; one insert container follows per track. No types.
-fn named_tracks(b: &[u8], count: usize) -> Vec<(String, u8)> {
-    blocks(b, TRACKS)
-        .into_iter()
-        .filter_map(|i| name_at(b, i + 9).map(|(n, _)| n))
-        .filter(|n| !RULERS.contains(&n.as_str()))
-        .take(count)
-        .map(|n| (n, 0))
-        .collect()
+fn named_tracks<'a>(d: &Blocks<'a>, count: usize) -> Vec<Listed<'a>> {
+    d.of(TRACKS).iter().filter_map(|&i| listed(d, i, i + 9, 0)).filter(|(n, ..)| !RULERS.contains(&n.as_str())).take(count).collect()
 }
 
 /// The session's tempo as Pro Tools keeps it.
@@ -316,8 +319,8 @@ impl PtxTempo {
     }
 }
 
-fn float(b: &[u8], at: usize) -> Option<f64> {
-    Some(f64::from_bits(uint(b, at, 8)?)).filter(|v| v.is_finite())
+fn float(b: Bytes, at: usize) -> Option<f64> {
+    Some(f64::from_bits(b.uint(at, 8)?)).filter(|v| v.is_finite())
 }
 
 fn bpm_ok(bpm: f64) -> Option<f64> {
@@ -325,7 +328,7 @@ fn bpm_ok(bpm: f64) -> Option<f64> {
 }
 
 /// The conductor switch byte: 1 on, 0 off, anything else unknown.
-fn switch(byte: Option<&u8>) -> Option<bool> {
+fn switch(byte: Option<u8>) -> Option<bool> {
     match byte {
         Some(0) => Some(false),
         Some(1) => Some(true),
@@ -335,52 +338,59 @@ fn switch(byte: Option<&u8>) -> Option<bool> {
 
 /// The tempo ruler's events from the first [`TEMPO`] block; the manual tempo and conductor switch
 /// after it, else from the transport and click settings; the meter at bar 1.
-fn session_tempo(b: &[u8]) -> PtxTempo {
+fn session_tempo(d: &Blocks) -> PtxTempo {
     let mut t = PtxTempo::default();
-    let Some(at) = blocks(b, TEMPO).into_iter().find(|&i| b.get(i + 9..i + 14) == Some(&b"Tempo"[..])) else { return t };
-    let Some(end) = block_end(b, at) else { return t };
-    let count = uint(b, at + 20, 4).unwrap_or(0);
+    let named = |i: usize, name: &[u8]| d.upto(i).get(i + 9, 5) == Some(name);
+    let Some(ruler) = d.of(TEMPO).iter().copied().find(|&i| named(i, b"Tempo")).and_then(|i| d.at(i)) else { return t };
+    let (at, end) = (ruler.start, ruler.end);
+    let b = d.upto(at);
+    let count = b.uint(at + 20, 4).unwrap_or(0);
     let per_tick = PT_TICKS_PER_QUARTER / soundcraft_time::TICKS_PER_QUARTER.unsigned_abs();
     let mut pos = at + 28;
     for _ in 0..count {
-        if pos >= end || b.get(pos..pos + 5) != Some(&b"Const"[..]) {
+        if pos >= end || b.get(pos, 5) != Some(&b"Const"[..]) {
             break;
         }
         let q = pos + 5;
-        let Some(len) = uint(b, q + 2, 4).and_then(|n| usize::try_from(n).ok()) else { break };
-        if b.get(q + 6..q + 9) != Some(&b"TMS"[..]) {
+        let Some(len) = b.usize(q + 2, 4) else { break };
+        if b.get(q + 6, 3) != Some(&b"TMS"[..]) {
             break;
         }
-        let tick = uint(b, q + 25, 8).and_then(|v| v.checked_sub(PT_TICK_ZERO));
-        let beat = uint(b, q + 43, 4).filter(|&v| v > 0);
+        let tick = b.uint(q + 25, 8).and_then(|v| v.checked_sub(PT_TICK_ZERO));
+        let beat = b.uint(q + 43, 4).filter(|&v| v > 0);
         if let (Some(tick), Some(raw), Some(beat)) = (tick, float(b, q + 35), beat) {
             // A tempo counted in other note values (eighths, dotted quarters) becomes quarter notes.
             if let Some(bpm) = bpm_ok(raw * beat as f64 / PT_TICKS_PER_QUARTER as f64) {
-                if t.ruler.is_empty() && b.get(q + 16) == Some(&1) {
-                    t.song_start = uint(b, q + 17, 8);
+                if t.ruler.is_empty() && b.byte(q + 16) == Some(1) {
+                    t.song_start = b.uint(q + 17, 8);
                 }
                 t.ruler.push((i64::try_from(tick / per_tick).unwrap_or(i64::MAX), bpm));
             }
         }
-        pos = q + 6 + len;
+        pos = (q + 6).saturating_add(len);
     }
     // Pro Tools 12 and later: the manual tempo and the switch follow the ruler inside its track.
-    if blocks(b, TEMPO_RULER).into_iter().any(|r| r < at && block_end(b, r).is_some_and(|e| e >= end + 9)) {
+    if let Some(track) = d.ancestors(at).find(|x| x.kind == TEMPO_RULER && x.end >= end + 9) {
+        let b = d.upto(track.start);
         t.manual = float(b, end).and_then(bpm_ok);
-        t.conductor = switch(b.get(end + 8));
+        t.conductor = switch(b.byte(end + 8));
     }
     if t.conductor.is_none() {
-        t.conductor =
-            blocks(b, TRANSPORT).into_iter().find(|&i| uint(b, i + 9 + 54, 4) == Some(PT_TICKS_PER_QUARTER)).and_then(|i| switch(b.get(i + 9 + 44)));
+        t.conductor = d
+            .of(TRANSPORT)
+            .iter()
+            .find(|&&i| d.upto(i).uint(i + 9 + 54, 4) == Some(PT_TICKS_PER_QUARTER))
+            .and_then(|&i| switch(d.upto(i).byte(i + 9 + 44)));
     }
     if t.manual.is_none() {
-        t.manual = blocks(b, CLICK).into_iter().find_map(|i| float(b, i + 30).and_then(bpm_ok));
+        t.manual = d.of(CLICK).iter().find_map(|&i| float(d.upto(i), i + 30).and_then(bpm_ok));
     }
-    t.meter = blocks(b, METER).into_iter().find(|&i| b.get(i + 9..i + 14) == Some(&b"Meter"[..])).and_then(|i| {
-        if uint(b, i + 20, 4)? == 0 || uint(b, i + 24, 8)? != PT_TICK_ZERO {
+    t.meter = d.of(METER).iter().copied().find(|&i| named(i, b"Meter")).and_then(|i| {
+        let b = d.upto(i);
+        if b.uint(i + 20, 4)? == 0 || b.uint(i + 24, 8)? != PT_TICK_ZERO {
             return None;
         }
-        Some((u32::try_from(uint(b, i + 36, 4)?).ok()?, u32::try_from(uint(b, i + 40, 4)?).ok()?))
+        Some((u32::try_from(b.uint(i + 36, 4)?).ok()?, u32::try_from(b.uint(i + 40, 4)?).ok()?))
     });
     t
 }
@@ -413,6 +423,16 @@ pub struct PtxPlacement {
     pub muted: bool,
 }
 
+/// A fade placed on a playlist.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PtxFade {
+    pub playlist: String,
+    /// Index into the session's fade list.
+    pub fade: usize,
+    /// Timeline position (samples).
+    pub position: u64,
+}
+
 /// A path in the session's bus list.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PtxPath {
@@ -442,10 +462,13 @@ pub struct PtxRoute {
 
 #[derive(Debug, Default)]
 pub struct Ptx {
+    /// The audio clip list, in the order placements index it.
     pub clips: Vec<PtxClip>,
     /// The session's audio file names (`Take.01_464.wav`), in the order clips index them.
     pub files: Vec<String>,
     pub placements: Vec<PtxPlacement>,
+    /// Fades on the playlists (not imported yet).
+    pub fades: Vec<PtxFade>,
     /// The playlist each track plays, in track order; the others are alternate takes.
     pub active: Vec<String>,
     /// Each listed track's type, beside `active`: 2 aux, 5 master, else audio.
@@ -464,6 +487,60 @@ pub struct Ptx {
     pub tempo: PtxTempo,
     /// Each track's palette colour (by track order, as `active`), `None` when never coloured.
     pub colors: Vec<Option<u16>>,
+    /// The block versions in the file, by content type.
+    pub versions: BTreeMap<u16, BTreeSet<u16>>,
+    /// What may make the import wrong or incomplete: a damaged file, blocks the importer reads in
+    /// a version no sample session has.
+    pub warnings: Vec<String>,
+}
+
+/// The content types the importer reads, what each holds, and the block versions seen in the
+/// sample sessions.
+const SEEN_VERSIONS: &[(u16, &str, &[u16])] = &[
+    (CLIP_DEF, "clip definitions", &[1, 2, 3, 4, 5]),
+    (media::FILE_LIST, "audio file list", &[2, 3]),
+    (media::FILE_NAMES, "audio file names", &[1]),
+    (CLIP_LIST, "audio clip list", &[1]),
+    (CLIP_ENTRY, "audio clip entries", &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+    (PLAYLIST, "playlists", &[2, 3]),
+    (PLACEMENT, "clip placements", &[8, 10]),
+    (ACTIVE, "playlist list", &[1]),
+    (HEADER_TRACK, "header track list", &[2, 4, 5, 6, 7, 8, 9, 10]),
+    (TRACKS, "track list", &[1, 7, 8, 9]),
+    (PLUGIN, "plugin list", &[4, 5, 6, 7, 9]),
+    (TRACK_INSERTS, "track inserts", &[1]),
+    (INSERT, "inserts", &[1]),
+    (INSERT_SLOT, "insert slots", &[1]),
+    (INSERT_PLUGIN, "insert plugin index", &[1]),
+    (INSERT_PLACE, "insert slot number", &[3, 5, 6, 7, 8, 10]),
+    (CHUNK, "plugin settings", &[1, 2]),
+    (PLUGIN_AUTOMATION, "plugin automation", &[1]),
+    (AUTOMATION_LANE, "automation lanes", &[1, 2]),
+    (BREAKPOINTS, "automation breakpoints", &[1]),
+    (BUS_LIST, "bus list", &[1, 2]),
+    (PATH, "busses", &[3, 5, 6, 7, 8, 10, 11, 12, 14]),
+    (TRACK, "track routing", &[1, 6, 7, 8, 9, 10, 11, 12, 13, 14]),
+    (MIXER_PATH, "mixer paths", &[1, 3, 5]),
+    (DESTINATION, "mixer destinations", &[1, 2, 3, 4, 5, 7, 8, 9]),
+    (LEVEL, "mixer levels", &[7, 8, 9, 13]),
+    (MIXER_LANE, "mixer automation", &[1]),
+    (TEMPO, "tempo ruler", &[3]),
+    (TEMPO_RULER, "tempo track", &[2]),
+    (METER, "meter ruler", &[1]),
+    (TRANSPORT, "transport settings", &[18, 21, 23]),
+    (CLICK, "click settings", &[5]),
+    (TRACK_DISPLAY, "track colours", &[2, 4, 5, 6, 7, 9, 10]),
+];
+
+/// A warning per content type the importer reads that comes in a version not in [`SEEN_VERSIONS`].
+fn version_warnings(versions: &BTreeMap<u16, BTreeSet<u16>>) -> Vec<String> {
+    SEEN_VERSIONS
+        .iter()
+        .filter_map(|(kind, what, seen)| {
+            let new: Vec<String> = versions.get(kind)?.iter().filter(|v| !seen.contains(v)).map(u16::to_string).collect();
+            (!new.is_empty()).then(|| format!("{what} (block {kind:#06x}) in version {}, not seen before: check them", new.join(", ")))
+        })
+        .collect()
 }
 
 /// Undoes the session's XOR. Block 1's padding is mostly zeros, so its most common byte is the step.
@@ -476,51 +553,6 @@ pub fn decode(raw: &[u8]) -> Vec<u8> {
     raw.iter().enumerate().map(|(i, &x)| if i < PLAIN { x } else { x ^ ((i >> 12) as u8).wrapping_mul(step) }).collect()
 }
 
-fn uint(b: &[u8], at: usize, width: usize) -> Option<u64> {
-    let bytes = b.get(at..at.checked_add(width)?)?;
-    Some(bytes.iter().rev().fold(0u64, |v, &x| (v << 8) | u64::from(x)))
-}
-
-/// Offsets of the blocks of `kind`.
-fn blocks(b: &[u8], kind: u16) -> Vec<usize> {
-    let tag = kind.to_le_bytes();
-    (0..b.len().saturating_sub(9))
-        .filter(|&i| {
-            b.get(i) == Some(&0x5a) && b.get(i + 7..i + 9) == Some(&tag[..]) && uint(b, i + 3, 4).is_some_and(|n| n > 0 && n < b.len() as u64)
-        })
-        .collect()
-}
-
-/// The length-prefixed name at `at`, and where it ends.
-fn name_at(b: &[u8], at: usize) -> Option<(String, usize)> {
-    let n = usize::try_from(uint(b, at, 4)?).ok().filter(|&n| n <= 1024)?;
-    let bytes = b.get(at + 4..at + 4 + n)?;
-    Some((String::from_utf8_lossy(bytes).into_owned(), at + 4 + n))
-}
-
-/// Where the block at `at` ends.
-fn block_end(b: &[u8], at: usize) -> Option<usize> {
-    at.checked_add(7)?.checked_add(usize::try_from(uint(b, at + 3, 4)?).ok()?)
-}
-
-/// The blocks directly inside `from..to` as (start, end, type). Payloads can hold data between
-/// their blocks, so bytes that don't start a block that fits are skipped.
-fn children(b: &[u8], from: usize, to: usize) -> Vec<(usize, usize, u16)> {
-    let mut out = Vec::new();
-    let mut i = from;
-    while i + 9 <= to {
-        let end = (b.get(i) == Some(&0x5a)).then(|| block_end(b, i)).flatten().filter(|&e| e >= i + 9 && e <= to);
-        match (end, uint(b, i + 7, 2).and_then(|t| u16::try_from(t).ok())) {
-            (Some(e), Some(kind)) => {
-                out.push((i, e, kind));
-                i = e;
-            }
-            _ => i += 1,
-        }
-    }
-    out
-}
-
 /// The 8-byte ids (each after a u32 0x2a) in `b[from..to]`.
 fn path_ids(b: &[u8], from: usize, to: usize) -> Vec<&[u8]> {
     let Some(span) = b.get(from..to.min(b.len())) else { return Vec::new() };
@@ -529,18 +561,19 @@ fn path_ids(b: &[u8], from: usize, to: usize) -> Vec<&[u8]> {
 
 /// The session's bus list. A channel of a path (`Bus 43` of `Bus 43-44`) feeds hardware when its
 /// path does: it names its path's id after its own.
-fn bus_paths(b: &[u8]) -> Vec<PtxPath> {
-    let Some(&list) = blocks(b, BUS_LIST).first() else { return Vec::new() };
-    let Some(end) = block_end(b, list) else { return Vec::new() };
+fn bus_paths(d: &Blocks) -> Vec<PtxPath> {
+    let Some(&list) = d.of(BUS_LIST).first() else { return Vec::new() };
     let mut whole: Vec<(&[u8], bool)> = Vec::new();
     let mut parts: Vec<(PtxPath, Option<&[u8]>)> = Vec::new();
-    for (p, p_end, _) in children(b, list + 9, end).into_iter().filter(|c| c.2 == PATH) {
-        let Some((name, at)) = name_at(b, p + 11) else { continue };
-        let Some(channels) = uint(b, at, 4).and_then(|n| usize::try_from(n).ok()).filter(|&n| (1..=64).contains(&n)) else { continue };
+    for block in d.children(list).filter(|c| c.kind == PATH) {
+        let (p, p_end) = (block.start, block.end);
+        let b = d.upto(p);
+        let Some((name, at)) = b.name(p + 11) else { continue };
+        let Some(channels) = b.usize(at, 4).filter(|&n| (1..=64).contains(&n)) else { continue };
         let rest = at + 4 + 2 * channels;
-        let ids = path_ids(b, rest, (rest + 48).min(p_end));
-        if b.get(p + 10) == Some(&1) {
-            let hardware = b.get(rest..rest + 4).is_some_and(|f| f[..3] == [0xff, 0xff, 1] && f[3] == 1);
+        let ids = path_ids(b.b, rest, (rest + 48).min(p_end));
+        if b.byte(p + 10) == Some(1) {
+            let hardware = b.get(rest, 4).is_some_and(|f| f[..3] == [0xff, 0xff, 1] && f[3] == 1);
             if let Some(id) = ids.first() {
                 whole.push((id, hardware));
             }
@@ -563,8 +596,8 @@ fn bus_paths(b: &[u8]) -> Vec<PtxPath> {
 /// The panners in a mixer path's level block (a u8, then i32s: level in tenths of a dB, two
 /// words that are 0 in sessions seen, the first panner, six words on, the second panner). A
 /// block with those two words set is a layout not understood: none.
-fn mixer_pan(level: &[u8]) -> Option<(i32, i32)> {
-    let word = |i: usize| level.get(1 + 4 * i..5 + 4 * i).map(|w| i32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+fn mixer_pan(level: Bytes) -> Option<(i32, i32)> {
+    let word = |i: usize| level.i32(1 + 4 * i);
     let (left, right) = (word(3)?, word(10)?);
     let sane = |v: i32| (-100..=100).contains(&v);
     (word(1)? == 0 && word(2)? == 0 && sane(left) && sane(right)).then_some((left, right))
@@ -572,15 +605,19 @@ fn mixer_pan(level: &[u8]) -> Option<(i32, i32)> {
 
 /// A track's routing: the destination (and level) of each of its mixer paths, and the input
 /// named after its blocks (`01`, a flag, u16 n, n u32s, 9 bytes, then the name).
-fn track_route(b: &[u8], track: usize, end: usize) -> PtxRoute {
-    let kids = children(b, track + 9, end);
-    let mut paths = kids.iter().filter(|c| c.2 == MIXER_PATH).map(|&(m, m_end, _)| {
-        let inner = children(b, m + 9, m_end);
-        let dest = inner.iter().find(|c| c.2 == DESTINATION).and_then(|c| name_at(b, c.0 + 9 + 36)).map(|(n, _)| n).filter(|n| !n.is_empty())?;
-        let tenths = inner.iter().find(|c| c.2 == LEVEL).and_then(|c| b.get(c.0 + 10..c.0 + 14)?.try_into().ok()).map_or(0, i32::from_le_bytes);
-        let pan = inner.iter().find(|c| c.2 == LEVEL).and_then(|c| mixer_pan(b.get(c.0 + 9..c.1)?));
+fn track_route(d: &Blocks, track: usize, end: usize) -> PtxRoute {
+    let b = d.upto(track);
+    let mut paths = d.children(track).filter(|c| c.kind == MIXER_PATH).map(|m| {
+        let inner = |kind: u16| d.children(m.start).find(|c| c.kind == kind);
+        let dest = inner(DESTINATION).and_then(|c| d.upto(c.start).name(c.start + 9 + 36)).map(|(n, _)| n).filter(|n| !n.is_empty())?;
+        let level = inner(LEVEL);
+        let tenths = level.and_then(|c| d.upto(c.start).i32(c.start + 10)).unwrap_or(0);
+        let pan = level.and_then(|c| {
+            let b = d.upto(c.start);
+            mixer_pan(Bytes { b: b.b.get(c.start + 9..)?, ..b })
+        });
         // The path's first lane is its level.
-        let auto = inner.iter().find(|c| c.2 == MIXER_LANE).map(|c| level_lane(b, c.0)).unwrap_or_default();
+        let auto = inner(MIXER_LANE).map(|c| level_lane(d, c.start)).unwrap_or_default();
         Some((dest, tenths as f32 / 10.0, pan, auto))
     });
     let (output, fader_db, pan, fader_auto) = match paths.next().flatten() {
@@ -589,82 +626,48 @@ fn track_route(b: &[u8], track: usize, end: usize) -> PtxRoute {
     };
     let (sends, send_auto): (Vec<(String, f32)>, Vec<Vec<(u64, f32)>>) = paths.flatten().map(|(n, db, _, auto)| ((n, db), auto)).unzip();
     // The input follows the last mixer path; some tracks have two more bytes before it.
-    let last = kids.iter().filter(|c| c.2 == MIXER_PATH).map(|c| c.1).max().unwrap_or(track + 9);
+    let last = d.children(track).filter(|c| c.kind == MIXER_PATH).map(|c| c.end).max().unwrap_or(track + 9);
     let input = [last, last + 2].into_iter().find_map(|q| {
-        if b.get(q) != Some(&1) || b.get(q + 1).is_none_or(|f| *f > 1) {
+        if b.byte(q) != Some(1) || b.byte(q + 1).is_none_or(|f| f > 1) {
             return None;
         }
-        let n = usize::try_from(uint(b, q + 2, 2)?).ok().filter(|&n| n <= 64)?;
-        name_at(b, q + 4 + 4 * n + 9).filter(|(_, e)| *e <= end).map(|(name, _)| name)
+        let n = b.usize(q + 2, 2).filter(|&n| n <= 64)?;
+        b.name(q + 4 + 4 * n + 9).filter(|(_, e)| *e <= end).map(|(name, _)| name)
     });
     PtxRoute { input: input.filter(|n| !n.is_empty()), output, fader_db, pan, sends, fader_auto, send_auto }
 }
 
 /// A mixer level lane (a [`MIXER_LANE`] at `at`): like [`BREAKPOINTS`] but 2-byte values, tenths
 /// of a dB, so 6 bytes a point. Empty when it holds one value only (nothing moves).
-fn level_lane(b: &[u8], at: usize) -> Vec<(u64, f32)> {
+fn level_lane(d: &Blocks, at: usize) -> Vec<(u64, f32)> {
+    let b = d.upto(at);
     let p = at + 9;
-    let (Some(count), Some(2)) = (uint(b, p + 10, 4).and_then(|n| usize::try_from(n).ok()), uint(b, p + 14, 2)) else { return Vec::new() };
+    let (Some(count), Some(2)) = (b.usize(p + 10, 4), b.uint(p + 14, 2)) else { return Vec::new() };
     let points: Vec<(u64, f32)> = (0..count)
         .map_while(|i| {
             let o = p + 22 + i * 6;
-            let v = i16::from_le_bytes(b.get(o + 4..o + 6)?.try_into().ok()?);
-            Some((uint(b, o, 4)?, (f32::from(v) / 10.0).clamp(-144.0, 12.0)))
+            let v = b.i16(o + 4)?;
+            Some((b.uint(o, 4)?, (f32::from(v) / 10.0).clamp(-144.0, 12.0)))
         })
         .collect();
     let moves = points.windows(2).any(|w| w[0].1 != w[1].1);
     if points.len() == count && moves { points } else { Vec::new() }
 }
 
-/// Each track's routing, in track order (the tracks that carry an insert container, as
-/// [`TRACK_INSERTS`] lists them, so the order matches `active`).
-fn track_routes(b: &[u8]) -> Vec<PtxRoute> {
-    blocks(b, TRACK)
-        .into_iter()
-        .filter_map(|t| Some((t, block_end(b, t)?)))
-        .filter(|&(t, end)| end <= b.len() && children(b, t + 9, end).iter().any(|c| c.2 == TRACK_INSERTS))
-        .map(|(t, end)| track_route(b, t, end))
-        .collect()
-}
-
-fn clip_def(b: &[u8], block: usize) -> Option<PtxClip> {
-    let (name, end) = name_at(b, block + 9)?;
-    // Five header bytes; the high nibbles of bytes 1 and 2 are the widths of the offset and length.
-    let h = b.get(end..end + 5)?;
-    let (w_offset, w_length) = (usize::from(h[1] >> 4).min(8), usize::from(h[2] >> 4).min(8));
-    let offset = uint(b, end + 5, w_offset)?;
-    let length = uint(b, end + 5 + w_offset, w_length)?;
-    let file = block_end(b, block).and_then(|e| uint(b, e, 4)).and_then(|f| usize::try_from(f).ok());
-    Some(PtxClip { name, offset, length, file })
-}
-
-/// The audio file names in the file list, in index order.
-fn file_list(b: &[u8]) -> Vec<String> {
-    let Some(&list) = blocks(b, FILE_LIST).first() else { return Vec::new() };
-    let end = block_end(b, list).unwrap_or(0).min(b.len());
-    let mut out = Vec::new();
-    let mut i = list + 9;
-    while i + 8 <= end {
-        let typed =
-            name_at(b, i).filter(|(n, e)| !n.is_empty() && e + 4 <= end && b.get(*e..e + 4).is_some_and(|t| FILE_TYPES.iter().any(|k| &k[..] == t)));
-        match typed {
-            Some((name, e)) => {
-                out.push(name);
-                i = e + 4;
-            }
-            None => i += 1,
-        }
-    }
-    out
+/// The routing of each mixer track in `owners` (the one for each listed track; a track with
+/// none, such as a basic folder, has an empty route).
+fn track_routes(d: &Blocks, owners: &[Option<usize>]) -> Vec<PtxRoute> {
+    owners.iter().map(|t| t.and_then(|t| d.at(t)).map(|t| track_route(d, t.start, t.end)).unwrap_or_default()).collect()
 }
 
 /// Each track's palette colour, by track order ([`TRACK_DISPLAY`]); `None` for a track left on
 /// the default colour, and for every track in sessions that don't write the block.
-fn track_colors(b: &[u8], count: usize) -> Vec<Option<u16>> {
+fn track_colors(d: &Blocks, count: usize) -> Vec<Option<u16>> {
     let mut out = vec![None; count];
-    for at in blocks(b, TRACK_DISPLAY) {
-        let (Some(i), Some(c)) = (uint(b, at + 9, 2), uint(b, at + 13, 2)) else { continue };
-        if let Some(slot) = usize::try_from(i).ok().and_then(|i| out.get_mut(i))
+    for &at in d.of(TRACK_DISPLAY) {
+        let b = d.upto(at);
+        let (Some(i), Some(c)) = (b.usize(at + 9, 2), b.uint(at + 13, 2)) else { continue };
+        if let Some(slot) = out.get_mut(i)
             && c != u64::from(DEFAULT_COLOR)
         {
             *slot = u16::try_from(c).ok();
@@ -696,79 +699,65 @@ fn palette_color(i: u16) -> [u8; 3] {
 
 /// Reads the clips and their placements from a decoded session.
 pub fn parse(b: &[u8]) -> Ptx {
-    let clips: Vec<PtxClip> = blocks(b, CLIP_DEF).into_iter().filter_map(|d| clip_def(b, d)).collect();
-    // Each name block with the span it covers: a placement belongs to the innermost one holding it.
-    let names: Vec<(usize, usize, String)> = blocks(b, NAME)
-        .into_iter()
-        .filter_map(|q| {
-            let end = q.checked_add(7)?.checked_add(usize::try_from(uint(b, q + 3, 4)?).ok()?)?;
-            name_at(b, q + 9).map(|(n, _)| (q, end, n))
-        })
-        .collect();
-    let placements = blocks(b, PLACEMENT)
-        .into_iter()
-        .filter_map(|p| {
-            let clip = usize::try_from(uint(b, p + 11, 4)?).ok().filter(|&c| c < clips.len())?;
-            let position = uint(b, p + 16, 8)?;
-            let playlist = names.iter().rev().find(|(q, end, _)| *q < p && p < *end).map(|(_, _, n)| n.clone())?;
-            // The flags byte after the position: bit 1 is set on clips that play, clear on muted ones.
-            // A clip muted with Mute Clip can keep that bit: the byte after the placement block is 1
-            // (37-byte modern and 34-byte classic placements alike; in the classic ones it agrees with
-            // the flag bit in ~90 % of 1739 sampled, the rest are muted clips under the beat, In A
-            // Mix), or in the modern one its first payload byte is 1.
-            let len = uint(b, p + 3, 4).and_then(|n| usize::try_from(n).ok());
-            let modern = len == Some(0x25);
-            let after = len.filter(|&n| n == 0x25 || n == 0x22).and_then(|n| b.get(p + 7 + n));
-            let muted = b.get(p + 24).is_some_and(|f| f & 0x02 == 0) || after == Some(&1) || modern && b.get(p + 9).is_some_and(|&v| v & 1 != 0);
-            Some(PtxPlacement { playlist, clip, position, muted })
-        })
-        .collect();
+    let d = &Blocks::new(b);
+    let clips = media::clips(d);
+    let playlists::Placed { clips: placements, fades } = playlists::placed(d, clips.len());
     let version = pt_version(b);
-    let profile = Profile::detect(version.as_deref(), !blocks(b, ACTIVE).is_empty(), !blocks(b, TRACKS).is_empty());
-    let count = blocks(b, TRACK_INSERTS).len();
-    let mut listed: Vec<(String, u8)> = Vec::new();
+    let profile = Profile::detect(version.as_deref(), !d.of(ACTIVE).is_empty(), !d.of(TRACKS).is_empty());
+    let count = d.of(TRACK_INSERTS).len();
+    let mut listed: Vec<Listed> = Vec::new();
     for source in profile.track_sources() {
-        listed = source(b, count);
+        listed = source(d, count);
         if !listed.is_empty() && (!profile.needs_every_track() || listed.len() >= count) {
             break;
         }
     }
-    let kinds: Vec<u8> = listed.iter().map(|(_, k)| *k).collect();
-    let active: Vec<String> = listed.into_iter().map(|(n, _)| n).collect();
-    let inserts = (profile.insert_source())(b, &active);
-    let routes = (profile.route_source())(b);
-    let tempo = (profile.tempo_source())(b);
-    let colors = track_colors(b, active.len());
-    Ptx { clips, files: file_list(b), placements, active, kinds, inserts, paths: bus_paths(b), routes, version, profile, tempo, colors }
+    // The mixer track of each listed track; with no list, every mixer track in order.
+    let owners = if listed.is_empty() {
+        tracks::mixer_tracks(d).into_iter().map(Some).collect()
+    } else {
+        tracks::pair(d, &listed.iter().map(|(_, _, entry)| *entry).collect::<Vec<_>>())
+    };
+    let kinds: Vec<u8> = listed.iter().map(|(_, k, _)| *k).collect();
+    let active: Vec<String> = listed.into_iter().map(|(n, ..)| n).collect();
+    let inserts = (profile.insert_source())(d, &active, &owners);
+    let routes = (profile.route_source())(d, &owners);
+    let tempo = (profile.tempo_source())(d);
+    let colors = track_colors(d, active.len());
+    let versions = d.versions();
+    let mut warnings: Vec<String> =
+        d.broken_at.map(|at| format!("the file is truncated or damaged at byte {at}: the import may be incomplete")).into_iter().collect();
+    warnings.extend(version_warnings(&versions));
+    let files = media::files(d);
+    Ptx { clips, files, placements, fades, active, kinds, inserts, paths: bus_paths(d), routes, version, profile, tempo, colors, versions, warnings }
 }
 
 /// The plugins on tracks' inserts: each insert's chunk names its plugin by the plugin list's ids
 /// (else the insert's plugin index); the insert container it sits in is its track's.
-fn chunk_inserts(b: &[u8], active: &[String]) -> Vec<PtxInsert> {
+fn chunk_inserts(d: &Blocks, active: &[String], owners: &[Option<usize>]) -> Vec<PtxInsert> {
     // Each named plugin with its ids (manufacturer, product, plugin: 4 bytes each after the name).
-    let plugins: Vec<(String, Vec<u8>)> = blocks(b, PLUGIN)
-        .into_iter()
-        .filter_map(|i| {
-            let (n, end) = name_at(b, i + 10)?;
-            Some((n, b.get(end..end + 12)?.to_vec()))
+    let plugins: Vec<(String, Vec<u8>)> = d
+        .of(PLUGIN)
+        .iter()
+        .filter_map(|&i| {
+            let b = d.upto(i);
+            let (n, end) = b.name(i + 10)?;
+            Some((n, b.get(end, 12)?.to_vec()))
         })
         .filter(|(n, _)| !n.is_empty())
         .collect();
-    let owners: Vec<(usize, usize)> = blocks(b, TRACK_INSERTS)
-        .into_iter()
-        .filter_map(|i| Some((i, i.checked_add(7)?.checked_add(usize::try_from(uint(b, i + 3, 4)?).ok()?)?)))
-        .collect();
-    let chunks = blocks(b, CHUNK);
-    let slots: Vec<(usize, usize)> = blocks(b, INSERT_SLOT).into_iter().filter_map(|i| Some((i, block_end(b, i)?))).collect();
-    blocks(b, INSERT)
-        .into_iter()
-        .filter_map(|s| {
-            let slot = uint(b, s + 29, 2).and_then(|v| usize::try_from(v).ok()).filter(|&v| v < 10);
-            let track = owners.iter().position(|&(start, end)| start < s && s < end)?;
-            let end = s.checked_add(7)?.checked_add(usize::try_from(uint(b, s + 3, 4)?).ok()?)?;
-            let chunk = chunks.iter().find(|&&k| s < k && k < end).and_then(|&k| {
-                let n = usize::try_from(uint(b, k + 13, 4)?).ok()?;
-                b.get(k + 17..k.checked_add(17)?.checked_add(n)?)
+    d.of(INSERT)
+        .iter()
+        .filter_map(|&s| {
+            let b = d.upto(s);
+            let slot = b.usize(s + 29, 2).filter(|&v| v < 10);
+            let owner = d.ancestors(s).find(|x| x.kind == TRACK)?;
+            let track = owners.iter().position(|t| *t == Some(owner.start))?;
+            d.ancestors(s).find(|x| x.kind == TRACK_INSERTS)?;
+            let end = d.at(s)?.end;
+            let chunk = d.first_within(CHUNK, s, end).and_then(|k| {
+                let b = d.upto(k);
+                b.get(k + 17, b.usize(k + 13, 4)?)
             });
             // The chunk names its plugin by the same ids as the plugin list, each 4 bytes reversed:
             // exact, where the insert's plugin index isn't in older sessions.
@@ -784,40 +773,38 @@ fn chunk_inserts(b: &[u8], active: &[String]) -> Vec<PtxInsert> {
             let state = chunk.filter(|_| by_ids.is_some()).map(|c| c.get(AAX_HEADER..).unwrap_or(c).to_vec()).filter(|c| !c.is_empty());
             let plugin = match by_ids {
                 Some(n) => n,
-                None => plugins.get(usize::try_from(uint(b, s + 18, 2)?).ok()?)?.0.clone(),
+                None => plugins.get(b.usize(s + 18, 2)?)?.0.clone(),
             };
             // The insert's automation sits next to it, in the same insert slot.
-            let automation = slots
-                .iter()
-                .filter(|&&(a, z)| a < s && end <= z)
-                .min_by_key(|&&(a, z)| z - a)
-                .map(|&(a, z)| {
-                    children(b, a + 9, z).into_iter().filter(|c| c.2 == PLUGIN_AUTOMATION).flat_map(|c| plugin_lanes(b, c.0, c.1)).collect()
-                })
+            let automation = d
+                .ancestors(s)
+                .find(|x| x.kind == INSERT_SLOT)
+                .map(|slot| d.children(slot.start).filter(|c| c.kind == PLUGIN_AUTOMATION).flat_map(|c| plugin_lanes(d, c.start)).collect())
                 .unwrap_or_default();
             Some(PtxInsert { playlist: active.get(track)?.clone(), slot, plugin, state, automation })
         })
         .collect()
 }
 
-/// The automated parameters in a [`PLUGIN_AUTOMATION`] block (`at..end`).
-fn plugin_lanes(b: &[u8], at: usize, end: usize) -> Vec<PtxLane> {
-    children(b, at + 9, end)
-        .into_iter()
-        .filter(|c| c.2 == AUTOMATION_LANE)
-        .filter_map(|(la, lz, _)| {
-            let (pa, pz, _) = children(b, la + 9, lz).into_iter().find(|c| c.2 == BREAKPOINTS)?;
-            let (name, _) = name_at(b, pz)?;
+/// The automated parameters in a [`PLUGIN_AUTOMATION`] block at `at`.
+fn plugin_lanes(d: &Blocks, at: usize) -> Vec<PtxLane> {
+    d.children(at)
+        .filter(|c| c.kind == AUTOMATION_LANE)
+        .filter_map(|lane| {
+            let points = d.children(lane.start).find(|c| c.kind == BREAKPOINTS)?;
+            let (pa, pz) = (points.start, points.end);
+            let (name, _) = d.upto(lane.start).name(pz)?;
+            let b = d.upto(pa);
             let p = pa + 9;
-            let count = usize::try_from(uint(b, p + 10, 4)?).ok()?;
-            if uint(b, p + 14, 2)? != 4 || p + 22 + count * 8 > pz {
+            let count = b.usize(p + 10, 4)?;
+            if b.uint(p + 14, 2)? != 4 || count > pz.saturating_sub(p + 22) / 8 {
                 return None;
             }
             let points = (0..count)
                 .filter_map(|i| {
                     let o = p + 22 + i * 8;
-                    let at = uint(b, o, 4)?;
-                    let v = i32::from_le_bytes(b.get(o + 4..o + 8)?.try_into().ok()?);
+                    let at = b.uint(o, 4)?;
+                    let v = b.i32(o + 4)?;
                     Some((at, ((f64::from(v) + f64::from(1u32 << 30)) / f64::from(1u32 << 31)).clamp(0.0, 1.0) as f32))
                 })
                 .collect();
@@ -1018,8 +1005,8 @@ pub fn xpitch_installed() -> bool {
 
 /// Whether the Pro Tools session at `path` has an Auto-Tune Live insert.
 pub fn uses_autotune_live(path: &str) -> bool {
-    let Ok(raw) = crate::io::read_file(path) else { return false };
-    parse(&decode(&raw)).inserts.iter().any(|i| i.plugin == "Auto-Tune Live")
+    let Ok(Ok(b)) = crate::io::read_file(path).map(|raw| crate::ptx_blocks::open(&raw)) else { return false };
+    parse(&b).inserts.iter().any(|i| i.plugin == "Auto-Tune Live")
 }
 
 /// Xpitch's value texts for its Key parameter, as its state writes them.
@@ -1271,10 +1258,21 @@ fn path_route(s: &mut Session, paths: &[PtxPath], main: Option<&str>, busses: &m
     Some(Route::Bus(id))
 }
 
+/// The output of the session's first master fader: the main output.
+fn master_output(ptx: &Ptx) -> Option<String> {
+    ptx.kinds.iter().position(|&k| k == 5).and_then(|i| ptx.routes.get(i)?.output.clone())
+}
+
+/// The listed track that is the main output's master fader.
+fn main_master(ptx: &Ptx, main: Option<&str>) -> Option<usize> {
+    let main = main?;
+    ptx.kinds.iter().zip(&ptx.routes).position(|(&k, r)| k == 5 && r.output.as_deref() == Some(main))
+}
+
 /// Routes the imported tracks as the session had them: each track's output and sends, and the
 /// bus each track listens to (hardware inputs are left alone).
 fn place_routes(s: &mut Session, ptx: &Ptx, tracks: &HashMap<String, (TrackId, String)>, shift: u64) {
-    let main = ptx.kinds.iter().position(|&k| k == 5).and_then(|i| ptx.routes.get(i)?.output.clone());
+    let main = master_output(ptx);
     let mut busses: HashMap<String, BusId> = HashMap::new();
     for (route, playlist) in ptx.routes.iter().zip(&ptx.active) {
         let ids: Vec<TrackId> = tracks.values().filter(|(_, pl)| pl == playlist).map(|(id, _)| *id).collect();
@@ -1297,7 +1295,10 @@ fn place_routes(s: &mut Session, ptx: &Ptx, tracks: &HashMap<String, (TrackId, S
             .collect();
         for id in ids {
             let Some(t) = s.track_mut(id) else { continue };
-            if let Some(o) = &output {
+            // A master fader's output is the main mix itself.
+            if let Some(o) = &output
+                && t.kind != TrackKind::Master
+            {
                 t.mixer.output = o.clone();
             }
             if let Some(i) = &input {
@@ -1414,6 +1415,11 @@ fn take_tag(name: &str) -> Option<&str> {
 fn find_audio(dir: &Path, entries: &[String], stem: &str, listed: Option<&str>) -> Option<PathBuf> {
     // A listed name with control characters is a folder record that holds other names, not a file name.
     let listed = listed.filter(|l| !l.chars().any(char::is_control)).map(|l| sound_base(l).unwrap_or(l));
+    // The file the session lists for the clip, when it is there and on the clip's side.
+    let side = |n: &str| n.rsplit_once('.').map(|(_, x)| x.to_string()).filter(|x| x == "L" || x == "R");
+    if let Some(p) = listed.filter(|l| side(stem).is_none_or(|x| side(l) == Some(x))).and_then(|l| audio_file(dir, l)) {
+        return Some(p);
+    }
     if let Some(p) = audio_file(dir, stem) {
         return Some(p);
     }
@@ -1422,8 +1428,7 @@ fn find_audio(dir: &Path, entries: &[String], stem: &str, listed: Option<&str>) 
         [one] => Some(dir.join(one)).filter(|p| file_found(p)),
         _ => None,
     };
-    // The clip's own name before the listed file: some sessions' file lists are shifted (the list's
-    // first record is a folder holding several names), so a listed name can be another take's file.
+    // A copy that lost its leading space or its spaces still goes by the clip's name.
     if let Some(p) = only(bases.iter().filter(|(_, b)| loose(b) == loose(stem)).map(|(e, _)| *e).collect()) {
         return Some(p);
     }
@@ -1538,9 +1543,11 @@ fn decode_all(files: Vec<PathBuf>) -> HashMap<PathBuf, Decoded> {
 /// side (`.L` / `.R`), with each clip placed where Pro Tools has it. Returns the files it could
 /// not find. A session starting at the usual 1-hour mark is moved to start at zero.
 pub fn open_ptx(e: &mut Engine, path: &str) -> Result<Vec<String>> {
-    let ptx = parse(&decode(&read_file(path)?));
+    let bytes = crate::ptx_blocks::open(&read_file(path)?).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
+    let ptx = parse(&bytes);
     if ptx.placements.is_empty() && ptx.active.is_empty() {
-        return Err(EngineError::Io(format!("{path}: no audio clips found (only Pro Tools 10-style sessions are read)")));
+        let why = ptx.warnings.first().map_or_else(|| "its layout is not one that is read".to_string(), Clone::clone);
+        return Err(EngineError::Io(format!("{path}: no tracks or audio clips found ({why})")));
     }
     let folder = Path::new(path).parent().map(Path::to_path_buf).unwrap_or_default();
     let dir = folder.join("Audio Files");
@@ -1587,13 +1594,23 @@ pub fn open_ptx(e: &mut Engine, path: &str) -> Result<Vec<String>> {
         .collect();
     // Every track the session lists, in order, clips or not (aux and effects returns too); the
     // master is the session's own.
-    for (name, kind) in ptx.active.iter().zip(&ptx.kinds) {
+    // The master fader on the main output: the one SoundCraft's master track stands for (it
+    // processes the main mix; master faders on other paths have nothing to stand for them).
+    let main = master_output(&ptx);
+    let mut unplaced_masters = Vec::new();
+    for (i, (name, kind)) in ptx.active.iter().zip(&ptx.kinds).enumerate() {
         let (kind, channels) = match kind {
-            5 => continue,
+            5 if main_master(&ptx, main.as_deref()) == Some(i) => (TrackKind::Master, 2),
+            5 => {
+                unplaced_masters.push(name.clone());
+                continue;
+            }
             2 => (TrackKind::Aux, 2),
+            10 => (TrackKind::Folder, 2),
             _ => (TrackKind::Audio, 1),
         };
-        let names = if stereo.contains(name.as_str()) { vec![format!("{name} L"), format!("{name} R")] } else { vec![name.clone()] };
+        let split = kind == TrackKind::Audio && stereo.contains(name.as_str());
+        let names = if split { vec![format!("{name} L"), format!("{name} R")] } else { vec![name.clone()] };
         for track_name in names {
             if let std::collections::hash_map::Entry::Vacant(slot) = tracks.entry(track_name) {
                 let id = s.add_track(kind, ChannelFormat::for_channels(channels), Some(slot.key()));
@@ -1726,6 +1743,16 @@ pub fn open_ptx(e: &mut Engine, path: &str) -> Result<Vec<String>> {
         ptx.version.as_deref().unwrap_or("(version not written)"),
         ptx.profile.label()
     ));
+    let fades = ptx.fades.iter().filter(|f| chosen.contains(f.playlist.as_str())).count();
+    if fades > 0 {
+        e.message(format!("{fades} fades are not imported yet: clips start and stop without them"));
+    }
+    for name in &unplaced_masters {
+        e.message(format!("master fader {name:?} is not on the main output: not imported"));
+    }
+    for w in &ptx.warnings {
+        e.message(format!("ptx import warning: {w}"));
+    }
     for m in &missing {
         e.message(format!("missing media: {m}"));
     }
@@ -1752,7 +1779,7 @@ mod tests {
             v
         };
         let b = [block(1, 43), block(0, DEFAULT_COLOR), block(9, 61)].concat();
-        assert_eq!(track_colors(&b, 3), vec![None, Some(43), None]);
+        assert_eq!(track_colors(&Blocks::new(&b), 3), vec![None, Some(43), None]);
         assert_eq!(palette_color(43), palette_color(43));
         assert_ne!(palette_color(43), palette_color(61));
     }
@@ -1879,7 +1906,7 @@ mod tests {
         let mut lanes = lane("Mix", &[(0, -(1 << 30)), (3_111_119, (1 << 30) - 1), (3_158_666, -(1 << 30))]);
         lanes.extend(lane("Feedback", &[(0, 0)]));
         let b = block(PLUGIN_AUTOMATION, &lanes);
-        let got = plugin_lanes(&b, 0, b.len());
+        let got = plugin_lanes(&Blocks::new(&b), 0);
         assert_eq!(got.len(), 1, "a one-point lane is left out");
         assert_eq!(got[0].name, "Mix");
         let pts: Vec<(u64, f32)> = got[0].points.iter().map(|&(a, v)| (a, (v * 100.0).round() / 100.0)).collect();
@@ -1900,9 +1927,9 @@ mod tests {
             block(MIXER_LANE, &p)
         };
         let b = lane(&[(0, -1440), (1_491_178, 37), (1_536_025, -1440)]);
-        assert_eq!(level_lane(&b, 0), vec![(0, -144.0), (1_491_178, 3.7), (1_536_025, -144.0)]);
+        assert_eq!(level_lane(&Blocks::new(&b), 0), vec![(0, -144.0), (1_491_178, 3.7), (1_536_025, -144.0)]);
         let flat = lane(&[(0, -1440), (158_760_000, -1440)]);
-        assert!(level_lane(&flat, 0).is_empty());
+        assert!(level_lane(&Blocks::new(&flat), 0).is_empty());
     }
 
     fn named(name: &str) -> Vec<u8> {
@@ -2002,11 +2029,11 @@ mod tests {
         for w in words {
             level.extend_from_slice(&w.to_le_bytes());
         }
-        assert_eq!(mixer_pan(&level), Some((-100, 40)));
+        assert_eq!(mixer_pan(Bytes::le(&level)), Some((-100, 40)));
         words[1] = 1;
         let odd: Vec<u8> = std::iter::once(1u8).chain(words.iter().flat_map(|w| w.to_le_bytes())).collect();
-        assert_eq!(mixer_pan(&odd), None, "unknown layout");
-        assert_eq!(mixer_pan(&level[..20]), None, "too short");
+        assert_eq!(mixer_pan(Bytes::le(&odd)), None, "unknown layout");
+        assert_eq!(mixer_pan(Bytes::le(&level[..20])), None, "too short");
     }
 
     #[test]
@@ -2027,7 +2054,7 @@ mod tests {
         list.extend(path("VoxKey", 1, false, 5, Some(9)));
         let mut b = vec![0u8; 16];
         b.extend(block(BUS_LIST, &list));
-        let got: Vec<(String, usize, bool)> = bus_paths(&b).into_iter().map(|p| (p.name, p.channels, p.hardware)).collect();
+        let got: Vec<(String, usize, bool)> = bus_paths(&Blocks::new(&b)).into_iter().map(|p| (p.name, p.channels, p.hardware)).collect();
         assert_eq!(
             got,
             [("A 1-2", 2, true), ("A 1", 1, true), ("Verb", 2, false), ("Verb.L", 1, false), ("VoxKey", 1, false)]
@@ -2042,7 +2069,8 @@ mod tests {
         b.extend(track("Vox", &[("Bus 3-4", -73), ("Verb", -263), ("Delay", -1440)], "Input 2", 0));
         b.extend(track("Verb", &[("A 1-2", 0)], "Verb", 2));
         b.extend(block(TRACK, &block(0x102d, &[0; 4])));
-        let routes = track_routes(&b);
+        let d = Blocks::new(&b);
+        let routes = track_routes(&d, &tracks::mixer_tracks(&d).into_iter().map(Some).collect::<Vec<_>>());
         assert_eq!(routes.len(), 2, "blocks without an insert container aren't tracks");
         assert_eq!(routes[0].output.as_deref(), Some("Bus 3-4"));
         assert_eq!(routes[0].sends, vec![("Verb".to_string(), -26.3), ("Delay".to_string(), -144.0)]);
@@ -2245,7 +2273,7 @@ mod tests {
         list.extend(named("Drive"));
         let mut def = named("Vox.191_464-01");
         def.extend_from_slice(&[0, 0x10, 0x10, 0, 0, 5, 9]);
-        let mut b = block(FILE_LIST, &list);
+        let mut b = block(media::FILE_LIST, &list);
         b.extend(block(CLIP_DEF, &def));
         b.extend_from_slice(&1u32.to_le_bytes());
         b.extend_from_slice(&[0; 16]);
@@ -2483,6 +2511,34 @@ mod tests {
             let got = ptx.tempo.bpm().unwrap_or(f64::NAN);
             assert!((got - want).abs() < 0.001, "{file}: tempo {got}, expected {want} ({:?})", ptx.tempo);
         }
+    }
+
+    #[test]
+    fn a_version_never_seen_is_warned_about() {
+        let mut seen = block(PLACEMENT, &[0; 32]);
+        seen[1] = 8;
+        assert!(parse(&seen).warnings.is_empty());
+        seen[1] = 99;
+        let ptx = parse(&seen);
+        assert_eq!(ptx.warnings, ["clip placements (block 0x104f) in version 99, not seen before: check them"]);
+        assert_eq!(ptx.versions.get(&PLACEMENT), Some(&BTreeSet::from([99])));
+    }
+
+    #[test]
+    fn a_file_that_is_no_session_is_refused_with_the_reason() {
+        let dir = std::env::temp_dir().join(format!("sc-ptx-refuse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ptf = vec![3u8];
+        ptf.extend_from_slice(b"0010111100101011");
+        ptf.extend_from_slice(&[1, 1, 0x10, 0x1a, 0x10, 0xe1]);
+        for (name, bytes, want) in [("a.ptx", b"RIFF....".to_vec(), "not a ptx session"), ("b.ptf", ptf, "scrambling type 1, big-endian")] {
+            let file = dir.join(name);
+            std::fs::write(&file, bytes).unwrap();
+            let mut e = Engine::new(Session::default());
+            let err = crate::io::open_session(&mut e, &file.to_string_lossy()).unwrap_err().to_string();
+            assert!(err.contains(want), "{err}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

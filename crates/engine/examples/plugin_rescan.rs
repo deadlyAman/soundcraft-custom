@@ -11,7 +11,9 @@ fn main() {
     let settings = ScanSettings::load(&dir.join("plugin-scan.json"));
     let list: ListFn = Arc::new(|d: &[(Format, std::path::PathBuf)]| list_candidates(d));
     let probe = child_probe(exe.into(), std::time::Duration::from_secs(60));
-    let (cache, sum) = run_scan(&old, &search_dirs(&settings.extra_dirs), false, &list, &probe, &AtomicBool::new(false), |i, n, p| eprintln!("{i}/{n} {}", p.display()));
+    let (cache, sum) = run_scan(&old, &search_dirs(&settings.extra_dirs), false, &list, &probe, &AtomicBool::new(false), |i, n, p| {
+        eprintln!("{i}/{n} {}", p.display())
+    });
     println!("{sum:?}");
     cache.save(&dir.join(CACHE_FILE)).expect("save");
 }

@@ -33,9 +33,9 @@
 
     <Icon Id="SoundcraftIcon.ico" SourceFile="$(var.IconPath)" />
     <Property Id="ARPPRODUCTICON" Value="SoundcraftIcon.ico" />
-    <Property Id="ARPURLINFOABOUT" Value="https://github.com/DeadlyGoonman/soundcraft-custom" />
-    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/DeadlyGoonman/soundcraft-custom/releases" />
-    <Property Id="ARPHELPLINK" Value="https://github.com/DeadlyGoonman/soundcraft-custom/issues" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/deadlyAman/soundcraft-custom" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/deadlyAman/soundcraft-custom/releases" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/deadlyAman/soundcraft-custom/issues" />
 
     <StandardDirectory Id="ProgramFiles6432Folder">
       <!-- Own folder: upstream installs to Program Files\SoundCraft, and sharing it would let either
