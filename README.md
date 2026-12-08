@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  Prompted and directed end-to-end by <a href="https://github.com/DeadlyGoonman"><b>DeadlyGoonman</b></a> —
+  Prompted and directed end-to-end by <a href="https://github.com/deadlyAman"><b>DeadlyGoonman</b></a> —
   every change in this fork (design, code and tests) was written by <b>Claude</b> (Anthropic's Claude Code).
   <br><b>This fork's changes are 100% AI-generated.</b>
 </p>
@@ -36,9 +36,9 @@
 
 ## This fork
 
-**[DeadlyGoonman/soundcraft-custom](https://github.com/deadlyAman/soundcraft-custom)** — a personal, independently
+**[deadlyAman/soundcraft-custom](https://github.com/deadlyAman/soundcraft-custom)** — a personal, independently
 maintained fork of upstream SoundCraft, not affiliated with or endorsed by the ArtCraft team. Prompted and directed
-end-to-end by **[DeadlyGoonman](https://github.com/DeadlyGoonman)**; every change below — design, code and tests —
+end-to-end by **[DeadlyGoonman](https://github.com/deadlyAman)**; every change below — design, code and tests —
 was written by **Claude** (Anthropic's Claude Code). **This fork's changes are 100% AI-generated.**
 
 - **Native ASIO host** — a from-scratch ASIO driver host (no Steinberg SDK), wired into playback and recording, with
@@ -408,8 +408,8 @@ The ArtCraft name, wordmark and logos are trademarks of the ArtCraft Team and ar
 fork.
 
 <p align="center">
-  <sub>This fork (<a href="https://github.com/deadlyAman/soundcraft-custom">DeadlyGoonman/soundcraft-custom</a>)
-  is prompted and directed by <a href="https://github.com/DeadlyGoonman">DeadlyGoonman</a>; its changes were written
+  <sub>This fork (<a href="https://github.com/deadlyAman/soundcraft-custom">deadlyAman/soundcraft-custom</a>)
+  is prompted and directed by <a href="https://github.com/deadlyAman">DeadlyGoonman</a>; its changes were written
   end-to-end by Claude (Anthropic's Claude Code) and are 100% AI-generated.</sub>
 </p>
 
