@@ -717,22 +717,7 @@ struct Side {
     loading: (usize, usize, String),
     /// The last session sent, for creating slots on demand once its batches are done.
     last: Option<Arc<Session>>,
-    /// Name of the session whose heavy plugins (see [`is_heavy`]) may be created now: set when it is
-    /// played or saved. Until then a big session leaves them out, so opening it neither fills memory
-    /// nor starves the UI; an editor opened for one creates just that one.
-    heavy_for: Option<String>,
 }
-
-/// Plugins whose instances are so costly (Auto-Tune Pro: 25-50 MB and a message-timer flood each)
-/// that a session with many leaves them uncreated until needed.
-fn is_heavy(id: &str) -> bool {
-    let Some(hex) = id.strip_prefix("vst3:") else { return false };
-    let bytes: Vec<u8> = (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()).collect();
-    String::from_utf8_lossy(&bytes).contains("o-Tune")
-}
-
-/// A session with at least this many heavy plugin slots defers them.
-const HEAVY_DEFER_MIN: usize = 8;
 
 /// Seconds of silence after which a stopped engine stops rendering plugins.
 const IDLE_TAIL_SECS: usize = 5;
@@ -774,7 +759,6 @@ impl Side {
             pending: None,
             loading: (0, 0, String::new()),
             last: None,
-            heavy_for: None,
         }
     }
 
@@ -1444,21 +1428,8 @@ impl Player {
 
     /// Creates every plugin the last session still lacks, now (before playing or opening an editor).
     pub fn finish_loading(&self) {
-        let again = {
-            let mut side = self.side();
-            let Some(s) = side.last.clone() else { return };
-            let fresh = side.heavy_for.as_deref() != Some(s.name.as_str());
-            side.heavy_for = Some(s.name.clone());
-            // Heavy plugins held back until now are created in this pass.
-            if fresh && side.pending.is_none() {
-                side.pending = Some(s);
-            }
-            side.pending.is_some()
-        };
-        if again {
-            while self.side().pending.is_some() {
-                self.continue_loading();
-            }
+        while self.side().pending.is_some() {
+            self.continue_loading();
         }
     }
 
@@ -1503,7 +1474,7 @@ impl Player {
 
     /// Opens the plugin's own editor window. Main thread only.
     pub fn open_editor(&self, track: TrackId, slot: usize) -> Result<(), String> {
-        // A plugin a big session left uncreated (see `is_heavy`) is made now.
+        // A plugin still waiting its turn while the session loads is made now.
         self.load_slot_now(track, slot);
         self.side().open_editor((track, slot))
     }
@@ -1731,7 +1702,6 @@ impl Side {
         }
         specs.sort_by_key(|x| uses[&x.id]);
         // A slot asked for now (its editor is opening) goes first.
-        let asked = self.first;
         if let Some(i) = self.first.take().and_then(|k| specs.iter().position(|x| (x.track, x.slot) == k)) {
             let spec = specs.remove(i);
             specs.insert(0, spec);
@@ -1739,13 +1709,6 @@ impl Side {
         let stale: Vec<(TrackId, usize)> = self.shadow.keys().filter(|k| !specs.iter().any(|x| (x.track, x.slot) == **k)).copied().collect();
         for k in stale {
             self.forget(k);
-        }
-        // A big session leaves its heavy plugins uncreated until it is played (or saved), or the
-        // slot's editor is asked for.
-        let heavy = specs.iter().filter(|x| is_heavy(&x.id)).count();
-        if heavy >= HEAVY_DEFER_MIN && self.heavy_for.as_deref() != Some(s.name.as_str()) {
-            let want = asked;
-            specs.retain(|x| !is_heavy(&x.id) || Some((x.track, x.slot)) == want);
         }
         let total = specs.len();
         let mut out = Vec::new();
@@ -1963,19 +1926,6 @@ impl soundcraft_asio::Callback for AsioCallback {
         // The driver hands over `frames` frames of `channels` interleaved samples each.
         let channels = output.len().checked_div(frames).unwrap_or(1).max(1);
         self.hub.fill(output, channels);
-    }
-}
-
-#[cfg(test)]
-mod heavy_tests {
-    use super::is_heavy;
-
-    #[test]
-    fn auto_tune_ids_are_heavy() {
-        assert!(is_heavy("vst3:415453563854413175746F2D54756E65"));
-        assert!(!is_heavy("vst3:5554535643527253636F6D7072657373"));
-        assert!(!is_heavy("eq_7band"));
-        assert!(!is_heavy("vst3:zz"));
     }
 }
 
