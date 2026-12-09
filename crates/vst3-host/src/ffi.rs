@@ -2975,6 +2975,25 @@ pub fn dismiss_message_boxes() {
 #[cfg(not(windows))]
 pub fn dismiss_message_boxes() {}
 
+/// Dispatches this thread's pending window messages (dev tools without a UI loop: some plugins
+/// finish starting up through messages, such as a licence check).
+#[cfg(windows)]
+pub fn pump_messages() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage};
+    // SAFETY: a zeroed MSG filled by PeekMessage; standard dispatch of this thread's queue.
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        while PeekMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&raw const msg);
+            DispatchMessageW(&raw const msg);
+        }
+    }
+}
+
+/// Nothing to do on other systems.
+#[cfg(not(windows))]
+pub fn pump_messages() {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
