@@ -105,7 +105,8 @@ fn soundtoys_state(id: &str, data: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     // The text must be for this plugin: its name, as the plugin list knows it.
-    let name = soundcraft_vst2_host::cached()?.into_iter().find(|d| d.id == id)?.name;
+    let desc = soundcraft_vst2_host::cached()?.into_iter().find(|d| d.id == id)?;
+    let name = desc.name.clone();
     let simple = |b: &[u8]| b.iter().filter(|c| c.is_ascii_alphanumeric()).map(u8::to_ascii_lowercase).collect::<Vec<u8>>();
     if simple(widget) != simple(name.as_bytes()) {
         return None;
@@ -116,7 +117,32 @@ fn soundtoys_state(id: &str, data: &[u8]) -> Option<Vec<u8>> {
     // A preset saved by a newer version makes the plugin show a message box on load (unknown
     // parameters), on every insert of every import: it is loaded once in a child process with
     // the box answered, and the state the plugin saves back is used.
-    Some(resaved_in_child(id, &out).unwrap_or(out))
+    // From a newer EchoBoy, Feel and Groove come back misread (a little off centre), which puts
+    // every echo late: they are centred.
+    let newer = soundtoys_saved_by(text).zip(vst2_version(&desc.version)).is_some_and(|(saved, have)| saved > have);
+    let center: Vec<String> = if newer && simple(widget) == b"echoboy" { vec!["Feel".into(), "Groove".into()] } else { Vec::new() };
+    Some(resaved_in_child(id, &out, center).unwrap_or(out))
+}
+
+/// The version a Soundtoys preset text was saved by (`SAVED_BY_VERSION = 5.1.1;`).
+fn soundtoys_saved_by(text: &[u8]) -> Option<(u32, u32, u32)> {
+    const KEY: &[u8] = b"SAVED_BY_VERSION = ";
+    let at = text.windows(KEY.len()).position(|w| w == KEY)? + KEY.len();
+    let rest = text.get(at..)?;
+    let v = std::str::from_utf8(rest.get(..rest.iter().position(|&b| b == b';')?)?).ok()?;
+    let mut it = v.trim().split('.').map(|x| x.parse::<u32>().ok());
+    Some((it.next()??, it.next().flatten().unwrap_or(0), it.next().flatten().unwrap_or(0)))
+}
+
+/// A VST2 plugin's version as its scan gives it (`327681` = 0x50001: 5.0.1).
+fn vst2_version(v: &str) -> Option<(u32, u32, u32)> {
+    let n: u32 = v.trim().parse().ok()?;
+    if n >= 0x10000 {
+        Some((n >> 16, (n >> 8) & 0xff, n & 0xff))
+    } else {
+        // Older style: 1234 = 1.2.3(4).
+        Some((n / 1000, n / 100 % 10, n / 10 % 10))
+    }
 }
 
 /// States already resaved: (plugin id, state) -> what the plugin saved back.
@@ -124,15 +150,16 @@ static RESAVED: Mutex<Option<HashMap<(String, Vec<u8>), Option<Vec<u8>>>>> = Mut
 
 /// `state` loaded into `id` in a child process and saved back, once per distinct state.
 /// `None` without a child to run, or when the plugin refused it.
-fn resaved_in_child(id: &str, state: &[u8]) -> Option<Vec<u8>> {
-    let key = (id.to_string(), state.to_vec());
+fn resaved_in_child(id: &str, state: &[u8], center: Vec<String>) -> Option<Vec<u8>> {
+    let mut key = (id.to_string(), state.to_vec());
+    key.1.extend(center.iter().flat_map(|c| c.bytes()));
     if let Some(v) = RESAVED.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new).get(&key) {
         return v.clone();
     }
     let exe = PROBE_EXE.get()?;
     let vst2: Vec<_> = soundcraft_vst2_host::cached().unwrap_or_default().into_iter().filter(|d| d.id == id).collect();
     crate::io::import_note(&format!("Preparing plugin settings: {}", vst2.first().map_or(id, |d| d.name.as_str())));
-    let job = StateJob { id: id.to_string(), vst3: Vec::new(), state: soundcraft_model::b64::encode(state), vst2, resave: true };
+    let job = StateJob { id: id.to_string(), vst3: Vec::new(), state: soundcraft_model::b64::encode(state), vst2, resave: true, center };
     let ran = serde_json::to_vec(&job).ok().map(|j| crate::plugin_scan::run_child(exe, &[STATE_PROBE_ARG.as_ref()], Some(j), STATE_PROBE_TIMEOUT));
     crate::io::import_note("");
     let saved = match &ran {
@@ -620,7 +647,7 @@ pub fn fresh_state(id: &str) -> Option<Vec<u8>> {
     let state = match PROBE_EXE.get() {
         Some(exe) => {
             let vst3: Vec<_> = soundcraft_vst3_host::cached().unwrap_or_default().into_iter().filter(|d| d.id == id).collect();
-            let job = StateJob { id: id.to_string(), vst3, state: String::new(), vst2: Vec::new(), resave: false };
+            let job = StateJob { id: id.to_string(), vst3, state: String::new(), vst2: Vec::new(), resave: false, center: Vec::new() };
             let ran =
                 serde_json::to_vec(&job).ok().map(|j| crate::plugin_scan::run_child(exe, &[STATE_PROBE_ARG.as_ref()], Some(j), STATE_PROBE_TIMEOUT));
             let state = match &ran {
@@ -662,6 +689,9 @@ struct StateJob {
     /// answered: a preset from a newer version comes back in the installed version's own form.
     #[serde(default)]
     resave: bool,
+    /// With `resave`: parameters (by name) set to the middle of their range before saving.
+    #[serde(default)]
+    center: Vec<String>,
 }
 
 /// Whether `id` takes `state` without crashing, hanging or refusing it, and ends up with
@@ -683,7 +713,7 @@ fn state_loads_in_child(id: &str, state: &[u8]) -> bool {
     let ok = PROBE_EXE.get().is_some_and(|exe| {
         let vst3: Vec<_> = soundcraft_vst3_host::cached().unwrap_or_default().into_iter().filter(|d| d.id == id).collect();
         crate::io::import_note(&format!("Checking plugin settings: {}", vst3.first().map_or(id, |d| d.name.as_str())));
-        let job = StateJob { id: id.to_string(), vst3, state: soundcraft_model::b64::encode(state), vst2: Vec::new(), resave: false };
+        let job = StateJob { id: id.to_string(), vst3, state: soundcraft_model::b64::encode(state), vst2: Vec::new(), resave: false, center: Vec::new() };
         // The job goes on the child's standard input: no file to write or clean up.
         let ran =
             serde_json::to_vec(&job).ok().map(|j| crate::plugin_scan::run_child(exe, &[STATE_PROBE_ARG.as_ref()], Some(j), STATE_PROBE_TIMEOUT));
@@ -733,9 +763,13 @@ pub fn state_probe_command_line(args: &[String]) -> Option<i32> {
         if job.resave {
             soundcraft_vst3_host::dismiss_message_boxes();
             let Some(state) = soundcraft_model::b64::decode(&job.state) else { return false };
-            let saved = soundcraft_mix::create_instance(&job.id, Some(&state), 48_000.0, 512, 2)
-                .filter(|n| !n.refused_state)
-                .and_then(|mut n| n.plugin.save_state());
+            let saved = soundcraft_mix::create_instance(&job.id, Some(&state), 48_000.0, 512, 2).filter(|n| !n.refused_state).and_then(|mut n| {
+                let ids: Vec<String> = n.plugin.info().params.iter().filter(|p| job.center.iter().any(|c| c == p.name)).map(|p| p.id.to_string()).collect();
+                for pid in ids {
+                    n.plugin.set_param(&pid, 0.5);
+                }
+                n.plugin.save_state()
+            });
             return match saved {
                 Some(s) => {
                     println!("{STATE_PROBE_MARK}saved {}", soundcraft_model::b64::encode(&s));
@@ -771,6 +805,15 @@ pub fn state_probe_command_line(args: &[String]) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn soundtoys_versions_compare() {
+        let text = b"WIDGET = EchoBoy;VERSION = 4;SAVED_BY_VERSION = 5.1.1;PRESET =0101;";
+        assert_eq!(soundtoys_saved_by(text), Some((5, 1, 1)));
+        assert_eq!(vst2_version("327681"), Some((5, 0, 1)));
+        assert!(soundtoys_saved_by(text) > vst2_version("327681"));
+        assert!(soundtoys_saved_by(b"PRESET =01;").is_none());
+    }
 
     #[test]
     fn a_plugin_that_is_not_installed_has_no_fresh_state_and_is_asked_once() {
