@@ -17,7 +17,10 @@ fn main() {
         if let Ok(ids) = std::env::var("TEXTS") {
             if let Some(mut ed) = n.plugin.editor() {
                 for pid in ids.split(',') {
-                    let t: Vec<String> = [0.0f32, 0.01, 0.05, 0.1, 0.4286, 0.5476, 0.9, 1.0].iter().map(|v| format!("{v}={}", ed.value_text(pid, *v).unwrap_or_default())).collect();
+                    let t: Vec<String> = [0.0f32, 0.01, 0.05, 0.1, 0.4286, 0.5476, 0.9, 1.0]
+                        .iter()
+                        .map(|v| format!("{v}={}", ed.value_text(pid, *v).unwrap_or_default()))
+                        .collect();
                     println!("  {pid}: {}", t.join(" | "));
                 }
             }
@@ -96,7 +99,8 @@ fn main() {
         let lat = n.plugin.latency();
         // RMS over 5 ms; echoes: envelope peaks above 30% of the loudest past the dry burst.
         let w = 240usize;
-        let env: Vec<f32> = (0..out.len().saturating_sub(w)).step_by(48).map(|i| (out[i..i + w].iter().map(|v| v * v).sum::<f32>() / w as f32).sqrt()).collect();
+        let env: Vec<f32> =
+            (0..out.len().saturating_sub(w)).step_by(48).map(|i| (out[i..i + w].iter().map(|v| v * v).sum::<f32>() / w as f32).sqrt()).collect();
         let start = (at + 960 + 480) / 48;
         let max = env[start..].iter().cloned().fold(0f32, f32::max);
         let mut peaks = Vec::new();

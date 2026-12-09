@@ -163,10 +163,9 @@ fn resaved_in_child(id: &str, state: &[u8], center: Vec<String>) -> Option<Vec<u
     let ran = serde_json::to_vec(&job).ok().map(|j| crate::plugin_scan::run_child(exe, &[STATE_PROBE_ARG.as_ref()], Some(j), STATE_PROBE_TIMEOUT));
     crate::io::import_note("");
     let saved = match &ran {
-        Some(Ok((text, _))) => text
-            .lines()
-            .find_map(|l| l.trim_end().strip_prefix(STATE_PROBE_MARK)?.strip_prefix("saved "))
-            .and_then(soundcraft_model::b64::decode),
+        Some(Ok((text, _))) => {
+            text.lines().find_map(|l| l.trim_end().strip_prefix(STATE_PROBE_MARK)?.strip_prefix("saved ")).and_then(soundcraft_model::b64::decode)
+        }
         _ => None,
     };
     if saved.is_none() {
@@ -713,7 +712,8 @@ fn state_loads_in_child(id: &str, state: &[u8]) -> bool {
     let ok = PROBE_EXE.get().is_some_and(|exe| {
         let vst3: Vec<_> = soundcraft_vst3_host::cached().unwrap_or_default().into_iter().filter(|d| d.id == id).collect();
         crate::io::import_note(&format!("Checking plugin settings: {}", vst3.first().map_or(id, |d| d.name.as_str())));
-        let job = StateJob { id: id.to_string(), vst3, state: soundcraft_model::b64::encode(state), vst2: Vec::new(), resave: false, center: Vec::new() };
+        let job =
+            StateJob { id: id.to_string(), vst3, state: soundcraft_model::b64::encode(state), vst2: Vec::new(), resave: false, center: Vec::new() };
         // The job goes on the child's standard input: no file to write or clean up.
         let ran =
             serde_json::to_vec(&job).ok().map(|j| crate::plugin_scan::run_child(exe, &[STATE_PROBE_ARG.as_ref()], Some(j), STATE_PROBE_TIMEOUT));
@@ -764,7 +764,8 @@ pub fn state_probe_command_line(args: &[String]) -> Option<i32> {
             soundcraft_vst3_host::dismiss_message_boxes();
             let Some(state) = soundcraft_model::b64::decode(&job.state) else { return false };
             let saved = soundcraft_mix::create_instance(&job.id, Some(&state), 48_000.0, 512, 2).filter(|n| !n.refused_state).and_then(|mut n| {
-                let ids: Vec<String> = n.plugin.info().params.iter().filter(|p| job.center.iter().any(|c| c == p.name)).map(|p| p.id.to_string()).collect();
+                let ids: Vec<String> =
+                    n.plugin.info().params.iter().filter(|p| job.center.iter().any(|c| c == p.name)).map(|p| p.id.to_string()).collect();
                 for pid in ids {
                     n.plugin.set_param(&pid, 0.5);
                 }

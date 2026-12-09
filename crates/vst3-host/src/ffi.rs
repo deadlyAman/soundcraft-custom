@@ -2922,8 +2922,7 @@ pub fn dismiss_message_boxes() {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, TRUE};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BM_CLICK, EnumChildWindows, EnumWindows, GetClassNameW, GetWindowThreadProcessId, IDOK, IsWindowVisible, PostMessageW, WM_CLOSE,
-        WM_COMMAND,
+        BM_CLICK, EnumChildWindows, EnumWindows, GetClassNameW, GetWindowThreadProcessId, IDOK, IsWindowVisible, PostMessageW, WM_CLOSE, WM_COMMAND,
     };
     fn class_of(hwnd: HWND) -> String {
         let mut class = [0u16; 16];
