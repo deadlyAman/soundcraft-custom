@@ -48,6 +48,9 @@ pub fn set_probe_exe(exe: PathBuf) {
 /// The settings to give `id` for the plugin data of a Pro Tools chunk, or `None` (defaults).
 /// `templates` holds each plugin's fresh state, made on first use.
 pub fn convert(id: &str, data: &[u8], templates: &mut HashMap<String, Option<Vec<u8>>>) -> Option<Vec<u8>> {
+    if let Some(state) = soundtoys_state(id, data) {
+        return Some(state);
+    }
     if !takes_converted(id, data) {
         return None;
     }
@@ -82,6 +85,68 @@ pub fn convert(id: &str, data: &[u8], templates: &mut HashMap<String, Option<Vec
 /// and for a VST2 one that the child cannot find, a timeout) is skipped.
 pub fn takes_converted(id: &str, data: &[u8]) -> bool {
     id.starts_with("vst3:") || juce_state(data).unwrap_or(data).starts_with(b"<PresetChunkXMLTree")
+}
+
+/// Soundtoys plugins keep the same preset text in every format: a u32 BE size, then
+/// `WIDGET = <plugin>;VERSION = ...;PRESET =<encoded>;` and zero padding. Their VST2 chunk is that
+/// text as is, so it becomes a SoundCraft VST2 state (`SCV2`, chunk kind 1, the text) for the
+/// plugin it names.
+fn soundtoys_state(id: &str, data: &[u8]) -> Option<Vec<u8>> {
+    const WIDGET: &[u8] = b"WIDGET = ";
+    if !id.starts_with("vst2:") {
+        return None;
+    }
+    let body = data.get(4..)?;
+    let rest = body.strip_prefix(WIDGET)?;
+    let len = body.iter().position(|&b| b == 0).unwrap_or(body.len());
+    let widget = rest.get(..rest.iter().position(|&b| b == b';')?)?;
+    let text = body.get(..len)?;
+    if !text.windows(8).any(|w| w == b"PRESET =") {
+        return None;
+    }
+    // The text must be for this plugin: its name, as the plugin list knows it.
+    let name = soundcraft_vst2_host::cached()?.into_iter().find(|d| d.id == id)?.name;
+    let simple = |b: &[u8]| b.iter().filter(|c| c.is_ascii_alphanumeric()).map(u8::to_ascii_lowercase).collect::<Vec<u8>>();
+    if simple(widget) != simple(name.as_bytes()) {
+        return None;
+    }
+    let mut out = b"SCV2".to_vec();
+    out.push(1);
+    out.extend_from_slice(text);
+    // A preset saved by a newer version makes the plugin show a message box on load (unknown
+    // parameters), on every insert of every import: it is loaded once in a child process with
+    // the box answered, and the state the plugin saves back is used.
+    Some(resaved_in_child(id, &out).unwrap_or(out))
+}
+
+/// States already resaved: (plugin id, state) -> what the plugin saved back.
+static RESAVED: Mutex<Option<HashMap<(String, Vec<u8>), Option<Vec<u8>>>>> = Mutex::new(None);
+
+/// `state` loaded into `id` in a child process and saved back, once per distinct state.
+/// `None` without a child to run, or when the plugin refused it.
+fn resaved_in_child(id: &str, state: &[u8]) -> Option<Vec<u8>> {
+    let key = (id.to_string(), state.to_vec());
+    if let Some(v) = RESAVED.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new).get(&key) {
+        return v.clone();
+    }
+    let exe = PROBE_EXE.get()?;
+    let vst2: Vec<_> = soundcraft_vst2_host::cached().unwrap_or_default().into_iter().filter(|d| d.id == id).collect();
+    crate::io::import_note(&format!("Preparing plugin settings: {}", vst2.first().map_or(id, |d| d.name.as_str())));
+    let job = StateJob { id: id.to_string(), vst3: Vec::new(), state: soundcraft_model::b64::encode(state), vst2, resave: true };
+    let ran = serde_json::to_vec(&job).ok().map(|j| crate::plugin_scan::run_child(exe, &[STATE_PROBE_ARG.as_ref()], Some(j), STATE_PROBE_TIMEOUT));
+    crate::io::import_note("");
+    let saved = match &ran {
+        Some(Ok((text, _))) => text
+            .lines()
+            .find_map(|l| l.trim_end().strip_prefix(STATE_PROBE_MARK)?.strip_prefix("saved "))
+            .and_then(soundcraft_model::b64::decode),
+        _ => None,
+    };
+    if saved.is_none() {
+        log::warn!("{id}: the session's settings could not be resaved in a child process");
+    }
+    RESAVED.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new).insert(key, saved.clone());
+    saved
 }
 
 /// JUCE plugins (Auto-Tune Pro) save their chunk under a second Pro Tools-style 56-byte header
@@ -245,7 +310,7 @@ const AT_HUMANIZE: &str = "61";
 pub fn autotune_params(data: &[u8]) -> std::collections::BTreeMap<String, f32> {
     let mut out = std::collections::BTreeMap::new();
     if !data.starts_with(AAX_PARAMS) {
-        return out;
+        return autotune8_params(data);
     }
     for (name, v) in aax_named(data) {
         if !v.is_finite() {
@@ -266,6 +331,33 @@ pub fn autotune_params(data: &[u8]) -> std::collections::BTreeMap<String, f32> {
         };
         #[allow(clippy::cast_possible_truncation)]
         out.insert(id.to_string(), value as f32);
+    }
+    out
+}
+
+/// Auto-Tune 8's settings: `01 01`, one byte, then big-endian f32 values 0..1; the second is the
+/// retune speed (on the same curve as Auto-Tune Pro's), the third the key (n/11 from C), the
+/// fourth the scale (n/28: 0 major, 1 minor, 2 chromatic), the sixth humanize (0..1). Anything not
+/// exactly on those steps gives none.
+fn autotune8_params(data: &[u8]) -> std::collections::BTreeMap<String, f32> {
+    let mut out = std::collections::BTreeMap::new();
+    let value = |i: usize| data.get(3 + 4 * i..7 + 4 * i).and_then(|b| b.try_into().ok()).map(f32::from_be_bytes).filter(|v| (0.0..=1.0).contains(v));
+    let step = |v: f32, n: f32| ((v * n - (v * n).round()).abs() < 0.001).then(|| (v * n).round());
+    if !data.starts_with(&[1, 1]) {
+        return out;
+    }
+    let (Some(retune), Some(key), Some(scale)) = (value(1), value(2).and_then(|v| step(v, 11.0)), value(3).and_then(|v| step(v, 28.0))) else {
+        return out;
+    };
+    out.insert(AT_RETUNE.to_string(), retune);
+    out.insert(AT_KEY.to_string(), key);
+    if scale <= 2.0 {
+        out.insert(AT_SCALE.to_string(), scale);
+        // Pro's Modern Scale list: Chromatic, Major, Minor, ...
+        out.insert(AT_MODERN_SCALE.to_string(), if scale == 2.0 { 0.0 } else { scale + 1.0 });
+    }
+    if let Some(h) = value(5) {
+        out.insert(AT_HUMANIZE.to_string(), h);
     }
     out
 }
@@ -528,7 +620,7 @@ pub fn fresh_state(id: &str) -> Option<Vec<u8>> {
     let state = match PROBE_EXE.get() {
         Some(exe) => {
             let vst3: Vec<_> = soundcraft_vst3_host::cached().unwrap_or_default().into_iter().filter(|d| d.id == id).collect();
-            let job = StateJob { id: id.to_string(), vst3, state: String::new() };
+            let job = StateJob { id: id.to_string(), vst3, state: String::new(), vst2: Vec::new(), resave: false };
             let ran =
                 serde_json::to_vec(&job).ok().map(|j| crate::plugin_scan::run_child(exe, &[STATE_PROBE_ARG.as_ref()], Some(j), STATE_PROBE_TIMEOUT));
             let state = match &ran {
@@ -563,6 +655,13 @@ struct StateJob {
     vst3: Vec<soundcraft_vst3_host::Vst3Descriptor>,
     /// Base64; empty asks for the plugin's default state instead of a check.
     state: String,
+    /// VST2 scan entries (the child has no scan of its own).
+    #[serde(default)]
+    vst2: Vec<soundcraft_vst2_host::Vst2Descriptor>,
+    /// Load `state` and print the state the plugin saves back (`saved <base64>`), message boxes
+    /// answered: a preset from a newer version comes back in the installed version's own form.
+    #[serde(default)]
+    resave: bool,
 }
 
 /// Whether `id` takes `state` without crashing, hanging or refusing it, and ends up with
@@ -584,7 +683,7 @@ fn state_loads_in_child(id: &str, state: &[u8]) -> bool {
     let ok = PROBE_EXE.get().is_some_and(|exe| {
         let vst3: Vec<_> = soundcraft_vst3_host::cached().unwrap_or_default().into_iter().filter(|d| d.id == id).collect();
         crate::io::import_note(&format!("Checking plugin settings: {}", vst3.first().map_or(id, |d| d.name.as_str())));
-        let job = StateJob { id: id.to_string(), vst3, state: soundcraft_model::b64::encode(state) };
+        let job = StateJob { id: id.to_string(), vst3, state: soundcraft_model::b64::encode(state), vst2: Vec::new(), resave: false };
         // The job goes on the child's standard input: no file to write or clean up.
         let ran =
             serde_json::to_vec(&job).ok().map(|j| crate::plugin_scan::run_child(exe, &[STATE_PROBE_ARG.as_ref()], Some(j), STATE_PROBE_TIMEOUT));
@@ -625,8 +724,26 @@ pub fn state_probe_command_line(args: &[String]) -> Option<i32> {
     let read = std::io::Read::read_to_string(&mut std::io::stdin(), &mut text).is_ok();
     let job = read.then(|| serde_json::from_str::<StateJob>(&text).ok()).flatten();
     let job_is_fresh = job.as_ref().is_some_and(|j| j.state.is_empty());
+    let job_is_resave = job.as_ref().is_some_and(|j| j.resave);
     let ok = job.is_some_and(|job| {
         soundcraft_vst3_host::set_scanned(job.vst3);
+        if !job.vst2.is_empty() {
+            soundcraft_vst2_host::set_scanned(job.vst2);
+        }
+        if job.resave {
+            soundcraft_vst3_host::dismiss_message_boxes();
+            let Some(state) = soundcraft_model::b64::decode(&job.state) else { return false };
+            let saved = soundcraft_mix::create_instance(&job.id, Some(&state), 48_000.0, 512, 2)
+                .filter(|n| !n.refused_state)
+                .and_then(|mut n| n.plugin.save_state());
+            return match saved {
+                Some(s) => {
+                    println!("{STATE_PROBE_MARK}saved {}", soundcraft_model::b64::encode(&s));
+                    true
+                }
+                None => false,
+            };
+        }
         if job.state.is_empty() {
             let fresh = soundcraft_mix::create_instance(&job.id, None, 48_000.0, 512, 2).and_then(|mut n| n.plugin.save_state());
             return match fresh {
@@ -643,7 +760,7 @@ pub fn state_probe_command_line(args: &[String]) -> Option<i32> {
         let after = n.plugin.save_state();
         !n.refused_state && after.is_some() && after != fresh
     });
-    if !job_is_fresh {
+    if !job_is_fresh && !job_is_resave {
         println!("{STATE_PROBE_MARK}{}", if ok { "ok" } else { "failed" });
     }
     use std::io::Write as _;
@@ -813,6 +930,20 @@ mod tests {
         assert!((400.0 * (7f64.powf(2.0 * (1.0 - x)) - 1.0) / 48.0 - 25.0).abs() < 0.01);
         assert_eq!(p.len(), 6, "note buttons are not Pro parameters");
         assert!(autotune_params(b"\x12\xc5\x88\x93 encrypted").is_empty());
+        // Auto-Tune 8: retune, key 8/11 (A flat), scale 1/28 (minor).
+        let mut eight = vec![1, 1, 0];
+        for v in [0.0f32, 0.6856, 8.0 / 11.0, 1.0 / 28.0] {
+            eight.extend_from_slice(&v.to_be_bytes());
+        }
+        let p = autotune_params(&eight);
+        assert_eq!((p.get("2"), p.get("1"), p.get("4")), (Some(&8.0), Some(&1.0), Some(&0.6856)));
+        // Chromatic, humanize 15.5 (the Pop it session's vocals: A minor would be 9/11, 1/28).
+        let mut eight = vec![1, 1, 0];
+        for v in [1.0f32, 0.885, 9.0 / 11.0, 2.0 / 28.0, 0.5, 0.155] {
+            eight.extend_from_slice(&v.to_be_bytes());
+        }
+        let p = autotune_params(&eight);
+        assert_eq!((p.get("1"), p.get("162"), p.get("61")), (Some(&2.0), Some(&0.0), Some(&0.155)));
     }
 
     #[test]

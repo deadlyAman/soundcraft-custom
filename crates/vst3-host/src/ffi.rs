@@ -2914,6 +2914,67 @@ pub fn quiet_crash_dialogs() {
 #[cfg(not(windows))]
 pub fn quiet_crash_dialogs() {}
 
+/// For the settings check child only: answers OK, from a background thread, to every message
+/// box this process shows (a plugin warning about a preset from a newer version of itself),
+/// so loading never waits on a click nobody will make.
+#[cfg(windows)]
+pub fn dismiss_message_boxes() {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, TRUE};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BM_CLICK, EnumChildWindows, EnumWindows, GetClassNameW, GetWindowThreadProcessId, IDOK, IsWindowVisible, PostMessageW, WM_CLOSE,
+        WM_COMMAND,
+    };
+    fn class_of(hwnd: HWND) -> String {
+        let mut class = [0u16; 16];
+        // SAFETY: the buffer's length is passed.
+        let n = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+        String::from_utf16_lossy(&class[..n.max(0) as usize])
+    }
+    // Clicks the dialog's first button (its own ids may not be IDOK) and counts it.
+    unsafe extern "system" fn click(child: HWND, found: LPARAM) -> i32 {
+        if class_of(child).eq_ignore_ascii_case("Button") {
+            // SAFETY: `found` points at the caller's counter for the length of the enumeration.
+            unsafe {
+                PostMessageW(child, BM_CLICK, 0, 0);
+                *(found as *mut u32) += 1;
+            }
+            return 0;
+        }
+        TRUE
+    }
+    unsafe extern "system" fn answer(hwnd: HWND, _: LPARAM) -> i32 {
+        let mut pid = 0u32;
+        // SAFETY: plain queries on a window handle the system handed us, and posted messages.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &raw mut pid);
+            // "#32770": the dialog class message boxes and plugin alerts use.
+            if pid == GetCurrentProcessId() && IsWindowVisible(hwnd) != 0 && class_of(hwnd) == "#32770" {
+                let mut found = 0u32;
+                EnumChildWindows(hwnd, Some(click), (&raw mut found) as LPARAM);
+                if found == 0 {
+                    PostMessageW(hwnd, WM_COMMAND, IDOK as usize, 0);
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+            }
+        }
+        TRUE
+    }
+    std::thread::spawn(|| {
+        loop {
+            // SAFETY: the callback only reads window facts and posts a message.
+            unsafe {
+                EnumWindows(Some(answer), 0);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    });
+}
+
+/// Nothing to do on other systems.
+#[cfg(not(windows))]
+pub fn dismiss_message_boxes() {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

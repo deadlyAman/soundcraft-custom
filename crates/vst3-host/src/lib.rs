@@ -56,13 +56,17 @@ mod plugin;
 mod registry;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use ffi::quiet_crash_dialogs;
+pub use ffi::{dismiss_message_boxes, quiet_crash_dialogs};
 #[cfg(not(target_arch = "wasm32"))]
 pub use plugin::Vst3Plugin;
 
 /// No crash dialogs to quiet without native plugin hosting.
 #[cfg(target_arch = "wasm32")]
 pub fn quiet_crash_dialogs() {}
+
+/// No plugin message boxes without native plugin hosting.
+#[cfg(target_arch = "wasm32")]
+pub fn dismiss_message_boxes() {}
 
 use soundcraft_dsp::{Category, Plugin, PluginInfo};
 use std::path::{Path, PathBuf};
