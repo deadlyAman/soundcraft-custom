@@ -42,7 +42,7 @@ const RULERS: [&str; 5] = ["Tempo", "Meter", "Key Signature", "Chord Symbols", "
 const PLUGIN: u16 = 0x1017;
 /// One per track, in track order: its inserts.
 const TRACK_INSERTS: u16 = 0x2627;
-/// An insert: plugin index ([`INSERT_PLUGIN`] child) and slot ([`INSERT_PLACE`] child).
+/// An insert: plugin index ([`INSERT_PLUGIN`] child) and settings ([`INSERT_PLACE`] child).
 const INSERT: u16 = 0x2615;
 const INSERT_PLUGIN: u16 = 0x2626;
 const INSERT_PLACE: u16 = 0x2613;
@@ -113,6 +113,8 @@ pub struct PtxInsert {
     pub plugin: String,
     /// The plugin's saved settings as Pro Tools stored them (its chunk), when there is one.
     pub state: Option<Vec<u8>>,
+    /// The insert is switched off: the byte after its settings chunk is 0 (1 when on).
+    pub bypassed: bool,
     /// The insert's automated parameters.
     pub automation: Vec<PtxLane>,
 }
@@ -750,12 +752,17 @@ fn chunk_inserts(d: &Blocks, active: &[String], owners: &[Option<usize>]) -> Vec
         .iter()
         .filter_map(|&s| {
             let b = d.upto(s);
-            let slot = b.usize(s + 29, 2).filter(|&v| v < 10);
             let owner = d.ancestors(s).find(|x| x.kind == TRACK)?;
             let track = owners.iter().position(|t| *t == Some(owner.start))?;
-            d.ancestors(s).find(|x| x.kind == TRACK_INSERTS)?;
+            // The track's insert list holds one entry per slot, A to J, empty ones too: the
+            // insert's place in it is its slot.
+            let list = d.ancestors(s).find(|x| x.kind == TRACK_INSERTS)?;
+            let slot = d.children(list.start).position(|c| c.start <= s && s < c.end).filter(|&v| v < 10);
             let end = d.at(s)?.end;
-            let chunk = d.first_within(CHUNK, s, end).and_then(|k| {
+            let chunk_at = d.first_within(CHUNK, s, end);
+            // After the chunk block: u8 on (1) or off (0), then `00 ff 00`.
+            let bypassed = chunk_at.and_then(|k| d.at(k)).and_then(|k| d.upto(s).get(k.end, 4)).is_some_and(|f| f == [0, 0, 0xff, 0]);
+            let chunk = chunk_at.and_then(|k| {
                 let b = d.upto(k);
                 b.get(k + 17, b.usize(k + 13, 4)?)
             });
@@ -781,7 +788,7 @@ fn chunk_inserts(d: &Blocks, active: &[String], owners: &[Option<usize>]) -> Vec
                 .find(|x| x.kind == INSERT_SLOT)
                 .map(|slot| d.children(slot.start).filter(|c| c.kind == PLUGIN_AUTOMATION).flat_map(|c| plugin_lanes(d, c.start)).collect())
                 .unwrap_or_default();
-            Some(PtxInsert { playlist: active.get(track)?.clone(), slot, plugin, state, automation })
+            Some(PtxInsert { playlist: active.get(track)?.clone(), slot, plugin, state, bypassed, automation })
         })
         .collect()
 }
@@ -1139,6 +1146,7 @@ fn place_plugins(s: &mut Session, inserts: &[PtxInsert], tracks: &HashMap<String
                     insert.state = state.as_deref().map(soundcraft_model::b64::encode);
                     insert.params.clone_from(&params);
                     insert.preset = format!("from {}", ins.plugin);
+                    insert.bypass = ins.bypassed;
                     *cell = Some(insert);
                     add_lanes(t, i, &lanes);
                 }
@@ -1162,6 +1170,7 @@ fn place_plugins(s: &mut Session, inserts: &[PtxInsert], tracks: &HashMap<String
                     let mut insert = soundcraft_model::Insert::new(builtin.to_string());
                     insert.params.clone_from(&params);
                     insert.preset = format!("from {}", ins.plugin);
+                    insert.bypass = ins.bypassed;
                     *cell = Some(insert);
                     add_lanes(t, i, &lanes);
                 }
@@ -1196,6 +1205,7 @@ fn place_plugins(s: &mut Session, inserts: &[PtxInsert], tracks: &HashMap<String
                         if variant {
                             insert.preset = format!("from {}", ins.plugin);
                         }
+                        insert.bypass = ins.bypassed;
                         *cell = Some(insert);
                         add_lanes(t, i, &lanes);
                     }
@@ -1212,7 +1222,9 @@ fn place_plugins(s: &mut Session, inserts: &[PtxInsert], tracks: &HashMap<String
                         let free = slot.filter(|&i| slots.get(i).is_some_and(Option::is_none)).or_else(|| slots.iter().position(Option::is_none));
                         match free.and_then(|i| slots.get_mut(i).map(|c| (i, c))) {
                             Some((i, cell)) => {
-                                *cell = Some(soundcraft_model::Insert::missing(&ins.plugin));
+                                let mut insert = soundcraft_model::Insert::missing(&ins.plugin);
+                                insert.bypass = ins.bypassed;
+                                *cell = Some(insert);
                                 (track, Some(i))
                             }
                             None => (track, slot),
