@@ -14,18 +14,8 @@ fn main() {
     let sr = 48_000.0f64;
     for bpm in args[2..].iter().map(|b| b.parse::<f64>().unwrap()) {
         let mut n = soundcraft_mix::create_instance(&id, state.as_deref(), sr as f32, 512, 2).expect("cannot create");
-        if let Ok(ids) = std::env::var("TEXTS") {
-            if let Some(mut ed) = n.plugin.editor() {
-                for pid in ids.split(',') {
-                    let t: Vec<String> = [0.0f32, 0.01, 0.05, 0.1, 0.4286, 0.5476, 0.9, 1.0]
-                        .iter()
-                        .map(|v| format!("{v}={}", ed.value_text(pid, *v).unwrap_or_default()))
-                        .collect();
-                    println!("  {pid}: {}", t.join(" | "));
-                }
-            }
-        }
-        if bpm == 145.0 {
+        // `PARAMS=1`: print every parameter with its text first.
+        if std::env::var_os("PARAMS").is_some() {
             let ids: Vec<(String, String)> = n.plugin.info().params.iter().map(|p| (p.id.to_string(), p.name.to_string())).collect();
             if let Some(mut ed) = n.plugin.editor() {
                 for (pid, name) in ids {
