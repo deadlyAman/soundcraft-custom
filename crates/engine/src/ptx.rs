@@ -115,6 +115,8 @@ pub struct PtxInsert {
     pub state: Option<Vec<u8>>,
     /// The insert is switched off: the byte after its settings chunk is 0 (1 when on).
     pub bypassed: bool,
+    /// The plugin takes mono in and gives stereo out (a mono/stereo plugin on a mono track).
+    pub stereo_out: bool,
     /// The insert's automated parameters.
     pub automation: Vec<PtxLane>,
 }
@@ -737,16 +739,18 @@ pub fn parse(b: &[u8]) -> Ptx {
 /// The plugins on tracks' inserts: each insert's chunk names its plugin by the plugin list's ids
 /// (else the insert's plugin index); the insert container it sits in is its track's.
 fn chunk_inserts(d: &Blocks, active: &[String], owners: &[Option<usize>]) -> Vec<PtxInsert> {
-    // Each named plugin with its ids (manufacturer, product, plugin: 4 bytes each after the name).
-    let plugins: Vec<(String, Vec<u8>)> = d
+    // Each named plugin with its ids (manufacturer, product, plugin: 4 bytes each after the name),
+    // then its channels in and out (`01 00` mono, `02 01` stereo): mono in, stereo out widens.
+    let plugins: Vec<(String, Vec<u8>, bool)> = d
         .of(PLUGIN)
         .iter()
         .filter_map(|&i| {
             let b = d.upto(i);
             let (n, end) = b.name(i + 10)?;
-            Some((n, b.get(end, 12)?.to_vec()))
+            let io = b.get(end + 12, 4);
+            Some((n, b.get(end, 12)?.to_vec(), io.is_some_and(|io| io[0] == 1 && io[2] == 2)))
         })
-        .filter(|(n, _)| !n.is_empty())
+        .filter(|(n, _, _)| !n.is_empty())
         .collect();
     d.of(INSERT)
         .iter()
@@ -771,16 +775,16 @@ fn chunk_inserts(d: &Blocks, active: &[String], owners: &[Option<usize>]) -> Vec
             let by_ids = chunk.and_then(|c| c.get(8..20)).and_then(|ids| {
                 let key: Vec<u8> = ids.chunks(4).flat_map(|w| w.iter().rev().copied()).collect();
                 // Auto-Tune Live's chunk ids end `ATLv` where its list entry has `ZTat`: manufacturer and product still name it.
-                plugins.iter().find(|(_, p)| *p == key).or_else(|| plugins.iter().find(|(_, p)| p.get(..8) == key.get(..8))).map(|(n, _)| n.clone())
+                plugins.iter().find(|(_, p, _)| *p == key).or_else(|| plugins.iter().find(|(_, p, _)| p.get(..8) == key.get(..8)))
             });
             // Past Pro Tools' 56-byte chunk header (size, version, four ids, a 32-byte name) is the
             // plugin's own data, which is what its VST3 / CLAP version reads. Only kept when the
             // chunk's ids name the plugin: the index fallback can be wrong, and another plugin's
             // settings must never reach it.
             let state = chunk.filter(|_| by_ids.is_some()).map(|c| c.get(AAX_HEADER..).unwrap_or(c).to_vec()).filter(|c| !c.is_empty());
-            let plugin = match by_ids {
-                Some(n) => n,
-                None => plugins.get(b.usize(s + 18, 2)?)?.0.clone(),
+            let (plugin, stereo_out) = match by_ids {
+                Some((n, _, w)) => (n.clone(), *w),
+                None => plugins.get(b.usize(s + 18, 2)?).map(|(n, _, w)| (n.clone(), *w))?,
             };
             // The insert's automation sits next to it, in the same insert slot.
             let automation = d
@@ -788,7 +792,7 @@ fn chunk_inserts(d: &Blocks, active: &[String], owners: &[Option<usize>]) -> Vec
                 .find(|x| x.kind == INSERT_SLOT)
                 .map(|slot| d.children(slot.start).filter(|c| c.kind == PLUGIN_AUTOMATION).flat_map(|c| plugin_lanes(d, c.start)).collect())
                 .unwrap_or_default();
-            Some(PtxInsert { playlist: active.get(track)?.clone(), slot, plugin, state, bypassed, automation })
+            Some(PtxInsert { playlist: active.get(track)?.clone(), slot, plugin, state, bypassed, stereo_out, automation })
         })
         .collect()
 }
@@ -996,8 +1000,8 @@ pub fn insert_plugin(e: &mut Engine, track: TrackId, slot: Option<usize>, id: &s
     }
 }
 
-/// Whether Auto-Tune Live inserts import as Xpitch (the user's choice when a session with Auto-Tune
-/// Live is opened).
+/// Whether Auto-Tune Live inserts, and Auto-Tune Pro inserts whose settings can't be read, import as
+/// Xpitch (the user's choice when such a session is opened).
 static LIVE_AS_XPITCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Imports Auto-Tune Live as Xpitch (when it is installed) instead of Auto-Tune Pro.
@@ -1010,10 +1014,29 @@ pub fn xpitch_installed() -> bool {
     installed_match("Xpitch", &installed_plugins(), true).is_some()
 }
 
-/// Whether the Pro Tools session at `path` has an Auto-Tune Live insert.
-pub fn uses_autotune_live(path: &str) -> bool {
-    let Ok(Ok(b)) = crate::io::read_file(path).map(|raw| crate::ptx_blocks::open(&raw)) else { return false };
-    parse(&b).inserts.iter().any(|i| i.plugin == "Auto-Tune Live")
+/// An Auto-Tune Pro insert saved by an older Auto-Tune Pro, whose settings are encrypted (`01 01 00`,
+/// then the encrypted data): the installed Auto-Tune Pro can't read them.
+fn old_autotune_pro(ins: &PtxInsert) -> bool {
+    ins.plugin == "Auto-Tune Pro" && ins.state.as_deref().is_some_and(|d| d.starts_with(&[1, 1, 0]))
+}
+
+/// Whether `ins` can become Xpitch: Auto-Tune Live, or an Auto-Tune Pro whose settings can't be read.
+fn xpitch_candidate(ins: &PtxInsert) -> bool {
+    ins.plugin == "Auto-Tune Live" || old_autotune_pro(ins)
+}
+
+/// What in the Pro Tools session at `path` could become Xpitch, as the question names it: Auto-Tune
+/// Live, or an older Auto-Tune Pro; `None` when nothing.
+pub fn xpitch_reason(path: &str) -> Option<&'static str> {
+    let b = crate::io::read_file(path).ok().and_then(|raw| crate::ptx_blocks::open(&raw).ok())?;
+    let inserts = parse(&b).inserts;
+    if inserts.iter().any(|i| i.plugin == "Auto-Tune Live") {
+        Some("Auto-Tune Live")
+    } else if inserts.iter().any(old_autotune_pro) {
+        Some("an older Auto-Tune Pro, whose settings can't be read here,")
+    } else {
+        None
+    }
 }
 
 /// Xpitch's value texts for its Key parameter, as its state writes them.
@@ -1113,14 +1136,18 @@ fn place_plugins(s: &mut Session, inserts: &[PtxInsert], tracks: &HashMap<String
         if targets.is_empty() {
             continue;
         }
-        let stereo = targets.first().and_then(|(t, _)| s.track(*t)).is_some_and(|t| t.format.channels() >= 2);
+        let mono = targets.first().and_then(|(t, _)| s.track(*t)).is_some_and(|t| t.format.channels() == 1);
+        // A mono-in/stereo-out insert takes the plugin's stereo version.
+        let stereo = !mono || ins.stereo_out;
         let lanes = shifted(&ins.automation, shift);
-        // Auto-Tune Live becomes Xpitch when the user chose that, with the settings that can be read.
-        if ins.plugin == "Auto-Tune Live"
+        // Auto-Tune Live (and an older Auto-Tune Pro) becomes Xpitch when the user chose that, with
+        // the settings that can be read.
+        if xpitch_candidate(ins)
             && LIVE_AS_XPITCH.load(std::sync::atomic::Ordering::Relaxed)
             && let Some(id) = find("Xpitch", stereo)
         {
-            let at = ins.state.as_deref().map(crate::ptx_settings::autotune_params).unwrap_or_default();
+            // An older Auto-Tune Pro's settings are encrypted: none (the shared group sets them once).
+            let at = ins.state.as_deref().filter(|_| !old_autotune_pro(ins)).map(crate::ptx_settings::autotune_params).unwrap_or_default();
             let (key, scale, transition) = xpitch_settings(&at);
             // Realtime mode (no latency) and instance group 0, written into the state so the editor opens on them.
             let fresh = templates.entry(id.clone()).or_insert_with(|| crate::ptx_settings::fresh_state(&id));
@@ -1206,6 +1233,7 @@ fn place_plugins(s: &mut Session, inserts: &[PtxInsert], tracks: &HashMap<String
                             insert.preset = format!("from {}", ins.plugin);
                         }
                         insert.bypass = ins.bypassed;
+                        insert.stereo = mono && ins.stereo_out;
                         *cell = Some(insert);
                         add_lanes(t, i, &lanes);
                     }

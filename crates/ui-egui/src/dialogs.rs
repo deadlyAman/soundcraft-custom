@@ -512,8 +512,11 @@ pub fn start_open(app: &mut SoundApp, path: String) {
     #[cfg(not(target_arch = "wasm32"))]
     if path.to_ascii_lowercase().ends_with(".ptx") {
         use soundcraft_engine::ptx;
-        if app.xpitch_choice.is_none() && ptx::xpitch_installed() && ptx::uses_autotune_live(&path) {
-            app.xpitch_ask = Some(path);
+        if app.xpitch_choice.is_none()
+            && ptx::xpitch_installed()
+            && let Some(reason) = ptx::xpitch_reason(&path)
+        {
+            app.xpitch_ask = Some((path, reason));
             return;
         }
         ptx::set_live_as_xpitch(app.xpitch_choice.take().unwrap_or(false));
@@ -540,17 +543,18 @@ pub fn start_open(app: &mut SoundApp, path: String) {
     }
 }
 
-/// Asks whether a session with Auto-Tune Live should use Xpitch instead, then opens it.
+/// Asks whether a session with Auto-Tune Live (or an older Auto-Tune Pro) should use Xpitch
+/// instead, then opens it.
 fn xpitch_window(app: &mut SoundApp, ctx: &egui::Context) {
-    let Some(path) = app.xpitch_ask.clone() else { return };
+    let Some((path, reason)) = app.xpitch_ask.clone() else { return };
     let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mut answer: Option<Option<bool>> = None;
     egui::Modal::new(egui::Id::new("xpitch_ask")).show(ctx, |ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
         ui.set_width(380.0);
-        ui.label(egui::RichText::new("Auto-Tune Live").font(bold(13.0)));
+        ui.label(egui::RichText::new("Auto-Tune").font(bold(13.0)));
         ui.label(&name);
-        ui.label("This session uses Auto-Tune Live. Use Xpitch instead? All of them run in Realtime mode and share one instance group, so they follow the same settings.");
+        ui.label(format!("This session uses {reason}. Use Xpitch instead? All of them run in Realtime mode and share one instance group, so they follow the same settings."));
         ui.horizontal(|ui| {
             if ui.button("Use Xpitch").clicked() {
                 answer = Some(Some(true));

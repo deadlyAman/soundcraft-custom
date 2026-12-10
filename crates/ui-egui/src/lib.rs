@@ -420,7 +420,7 @@ pub struct SoundApp {
     /// The session being opened off the UI thread, behind a progress window.
     pub(crate) opening: Option<dialogs::Opening>,
     /// A Pro Tools session with Auto-Tune Live waiting for the answer to "use Xpitch instead?".
-    pub(crate) xpitch_ask: Option<String>,
+    pub(crate) xpitch_ask: Option<(String, &'static str)>,
     /// That answer, kept for the open that follows it.
     pub(crate) xpitch_choice: Option<bool>,
     pub(crate) drop_preview: file_drop::DropPreview,
