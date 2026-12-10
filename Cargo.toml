@@ -5,7 +5,7 @@ exclude = ["vendor/egui-wgpu"]
 default-members = ["crates/*", "apps/*", "xtask"]
 
 [workspace.package]
-version = "0.15.1-custom.20"
+version = "0.15.1-custom.21"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.90"
