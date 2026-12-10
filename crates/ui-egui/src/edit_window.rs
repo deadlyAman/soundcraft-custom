@@ -75,9 +75,18 @@ pub struct EditLayout {
     /// A Ctrl+Shift+wheel swipe is still smoothing out: the timeline ignores it until egui settles.
     #[serde(skip)]
     wave_wheel: bool,
-    /// Middle-button autoscroll: where the button went down; the pointer's distance from it sets the speed.
+    /// Middle-button grab: where the pointer was last frame while the button is held; the view follows it.
     #[serde(skip)]
     autoscroll: Option<Pos2>,
+    /// Middle-button grab: press point, axis lock, and the off-axis motion swallowed by the lock.
+    #[serde(skip)]
+    grab: (Pos2, GrabLock, f32),
+    /// Right-button erase: where the pointer was last frame while the button is held over clips.
+    #[serde(skip)]
+    erasing: Option<Pos2>,
+    /// The right-button press deleted something: its release opens no menu.
+    #[serde(skip)]
+    erased: bool,
 }
 
 impl EditLayout {
@@ -451,7 +460,8 @@ fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
             return;
         }
     }
-    autoscroll(app, ui, area, tl);
+    grab_pan(app, ui, area, tl);
+    right_erase(app, ui, tl);
     let (delta, zoom, pointer, scrolling) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos(), i.is_scrolling()));
     let mut swipe = if scrolling { app.edit_layout.swipe } else { egui::Vec2::ZERO };
     if swipe.max_elem() < 6.0 {
@@ -471,42 +481,141 @@ fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
     }
 }
 
-/// Autoscroll speed in points per second for a pointer `dist` points from the anchor; the same up and down.
-fn autoscroll_speed(dist: f32) -> f32 {
-    let d = (dist.abs() - 8.0).max(0.0);
-    (6.0 * d + 0.02 * d * d).min(2000.0)
-}
-
-/// Middle-button hold-to-autoscroll over the track area: the further the pointer is below (above) the anchor, the faster the tracks scroll down (up).
-fn autoscroll(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
-    let (pressed, down, pointer, esc, dt) = ui.input(|i| {
-        (
-            i.pointer.button_pressed(egui::PointerButton::Middle),
-            i.pointer.middle_down(),
-            i.pointer.hover_pos(),
-            i.key_pressed(egui::Key::Escape),
-            i.stable_dt.clamp(0.0, 0.1),
-        )
+/// Middle-button grab over the track area: while it is held the tracks follow the pointer, across
+/// (time) and up and down (tracks), like dragging the page by hand.
+fn grab_pan(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
+    let (pressed, down, pointer, esc) = ui.input(|i| {
+        (i.pointer.button_pressed(egui::PointerButton::Middle), i.pointer.middle_down(), i.pointer.hover_pos(), i.key_pressed(egui::Key::Escape))
     });
     if pressed && app.edit_layout.autoscroll.is_none() && app.gesture.is_none() && tl.is_positive() && ui.rect_contains_pointer(area) {
         app.edit_layout.autoscroll = pointer;
+        app.edit_layout.grab = (pointer.unwrap_or_default(), GrabLock::Undecided, 0.0);
     }
-    let Some(anchor) = app.edit_layout.autoscroll else { return };
+    let Some(last) = app.edit_layout.autoscroll else { return };
     let Some(p) = pointer.filter(|_| down && !esc) else {
         app.edit_layout.autoscroll = None;
         return;
     };
-    let dy = p.y - anchor.y;
-    app.edit_layout.scroll_by(dy.signum() * autoscroll_speed(dy) * dt, tl.height());
-    let t = Tokens::current();
-    let painter = ui.painter();
-    painter.circle(anchor, 11.0, t.panel_bg, Stroke::new(1.5, t.accent));
-    painter.circle_filled(anchor, 2.0, t.accent);
-    for s in [-1.0_f32, 1.0] {
-        let tip = anchor + vec2(0.0, s * 8.0);
-        painter.add(Shape::convex_polygon(vec![tip, tip - vec2(3.5, s * 4.0), tip + vec2(3.5, -s * 4.0)], t.accent, Stroke::NONE));
+    let d = grab_step(&mut app.edit_layout.grab, last, p);
+    if d.x != 0.0 {
+        pan(app, -f64::from(d.x));
     }
-    ui.ctx().request_repaint();
+    if d.y != 0.0 {
+        app.edit_layout.scroll_by(-d.y, tl.height());
+    }
+    app.edit_layout.autoscroll = Some(p);
+    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+}
+
+/// Axis lock of a middle-button grab, chosen from the first few pixels of motion.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum GrabLock {
+    #[default]
+    Undecided,
+    Across,
+    UpDown,
+    Free,
+}
+
+/// The view motion for a grab moving from `last` to `p`. A mostly sideways start keeps the tracks on
+/// their line, a mostly vertical one keeps the time; pushing well off that axis frees it.
+fn grab_step(grab: &mut (Pos2, GrabLock, f32), last: Pos2, p: Pos2) -> egui::Vec2 {
+    const DECIDE: f32 = 6.0;
+    const BREAK: f32 = 40.0;
+    let (origin, lock, off) = grab;
+    let d = p - last;
+    match *lock {
+        GrabLock::Undecided => {
+            let t = p - *origin;
+            if t.length() < DECIDE {
+                return egui::Vec2::ZERO;
+            }
+            *lock = if t.x.abs() >= 2.0 * t.y.abs() {
+                GrabLock::Across
+            } else if t.y.abs() >= 2.0 * t.x.abs() {
+                GrabLock::UpDown
+            } else {
+                GrabLock::Free
+            };
+            match *lock {
+                GrabLock::Across => {
+                    *off = t.y;
+                    vec2(t.x, 0.0)
+                }
+                GrabLock::UpDown => {
+                    *off = t.x;
+                    vec2(0.0, t.y)
+                }
+                _ => t,
+            }
+        }
+        GrabLock::Across => {
+            *off += d.y;
+            if off.abs() > BREAK {
+                *lock = GrabLock::Free;
+            }
+            vec2(d.x, 0.0)
+        }
+        GrabLock::UpDown => {
+            *off += d.x;
+            if off.abs() > BREAK {
+                *lock = GrabLock::Free;
+            }
+            vec2(0.0, d.y)
+        }
+        GrabLock::Free => d,
+    }
+}
+
+/// Right button over the playlist: a click deletes the clip under the pointer, and holding it while
+/// dragging deletes every clip the pointer passes over. On empty space (or a lane showing
+/// automation) it does nothing here, and the lane's menu opens as before.
+fn right_erase(app: &mut SoundApp, ui: &Ui, tl: Rect) {
+    let (pressed, down, pointer) =
+        ui.input(|i| (i.pointer.button_pressed(egui::PointerButton::Secondary), i.pointer.secondary_down(), i.pointer.hover_pos()));
+    if pressed {
+        app.edit_layout.erased = false;
+        app.edit_layout.erasing = pointer.filter(|p| tl.contains(*p) && app.gesture.is_none() && ui.rect_contains_pointer(tl));
+    }
+    let Some(last) = app.edit_layout.erasing else { return };
+    let Some(p) = pointer.filter(|_| down) else {
+        app.edit_layout.erasing = None;
+        return;
+    };
+    // Every few points along the way since last frame, so a fast drag skips no clip.
+    let steps = ((p - last).length() / 4.0).ceil().max(1.0) as usize;
+    let mut doomed: Vec<ClipId> = Vec::new();
+    {
+        let s = app.engine.session();
+        for k in 0..=steps {
+            let q = last + (p - last) * (k as f32 / steps as f32);
+            if !tl.contains(q) {
+                continue;
+            }
+            let Some(track) = app.edit_layout.rows.iter().find_map(|(id, r)| {
+                let t = s.track(TrackId(*id))?;
+                // The track's main lane only, not its automation rows under it.
+                (q.y >= r[1] && q.y < r[1] + t.height.points()).then_some(t)
+            }) else {
+                continue;
+            };
+            if shown_automation(track).is_some() {
+                continue;
+            }
+            if let Some(c) = clip_at(track, sample_at(s, tl, q.x).max(0))
+                && !doomed.contains(&c.id)
+            {
+                doomed.push(c.id);
+            }
+        }
+    }
+    if !doomed.is_empty() {
+        let ids: Vec<u64> = doomed.iter().map(|c| c.0).collect();
+        let _ = app.run("edit.select", json!({"clips": ids}));
+        let _ = app.run("edit.clear", json!({}));
+        app.edit_layout.erased = true;
+    }
+    app.edit_layout.erasing = Some(p);
 }
 
 fn pan(app: &mut SoundApp, px: f64) {
@@ -1162,6 +1271,9 @@ fn auto_lane_body(
 /// Pointer editing on a lane under the track: breakpoints, pencil, and the selection.
 fn auto_lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, param: &AutoParam, lane: Rect, tl: Rect, n: usize) {
     let resp = ui.interact(lane, ui.id().with(("alane", track.id.0, n)), Sense::click_and_drag());
+    if app.edit_layout.erasing.is_some() || app.edit_layout.autoscroll.is_some() || ui.input(|i| i.pointer.middle_down()) {
+        return;
+    }
     let s = app.engine.session_arc();
     let tool = s.edit.tool;
     let mods = ui.input(|i| i.modifiers);
@@ -2522,8 +2634,12 @@ fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, 
                 let _ = app.run("automation.set_point", json!({"track": track.id.0, "param": param.id(), "at": at, "value": value}));
             }
         }
-    } else {
+    } else if !app.edit_layout.erased {
         resp.context_menu(|ui| clip_context_menu(app, ui, menu_clip));
+    }
+    // The right button is erasing clips, or the middle one grabs the view: no lane drag starts from either.
+    if app.edit_layout.erasing.is_some() || app.edit_layout.autoscroll.is_some() || ui.input(|i| i.pointer.middle_down()) {
+        return;
     }
     // Before the pointer-position bail-out below: the box sits over the lane, so the lane is not hovered.
     gain_text_edit(app, ui, track, lane, tl);
@@ -3820,6 +3936,60 @@ mod tests {
         assert_eq!(after.start - clip.start, by, "the clip trails the pointer");
     }
 
+    fn right(h: &mut Harness<SoundApp>, pos: Pos2, pressed: bool) {
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
+    }
+
+    fn clip_count(h: &Harness<SoundApp>) -> usize {
+        h.state().engine.session().tracks.iter().map(|t| t.clips().len()).sum()
+    }
+
+    #[test]
+    fn a_right_click_deletes_the_clip_under_the_pointer() {
+        let mut h = smart_demo();
+        let tl = timeline(&h);
+        let (clip, lane) = clip_on_screen(&h, |xs, xe| xe - xs > 40.0 && xs > tl.min.x + 10.0 && xe < tl.max.x - 10.0);
+        let s = h.state().engine.session();
+        let at = pos2((x_of(s, tl, clip.start) + x_of(s, tl, clip.end())) / 2.0, lane.center().y);
+        let n = clip_count(&h);
+        h.hover_at(at);
+        right(&mut h, at, true);
+        h.step();
+        right(&mut h, at, false);
+        h.run_steps(2);
+        assert!(h.state().engine.session().find_clip(clip.id).is_none(), "the clip is still there");
+        assert_eq!(clip_count(&h), n - 1, "more than the one clip went");
+    }
+
+    #[test]
+    fn a_right_drag_deletes_every_clip_it_passes() {
+        let mut h = smart_demo();
+        let tl = timeline(&h);
+        let (clip, lane) = clip_on_screen(&h, |xs, xe| xe - xs > 40.0 && xs > tl.min.x + 10.0 && xe < tl.max.x - 10.0);
+        let s = h.state().engine.session();
+        let y = lane.center().y;
+        let on_lane: Vec<ClipId> = s
+            .tracks
+            .iter()
+            .find(|t| t.clips().iter().any(|c| c.id == clip.id))
+            .unwrap()
+            .clips()
+            .iter()
+            .filter(|c| x_of(s, tl, c.end()) > tl.min.x + 2.0 && x_of(s, tl, c.start) < tl.max.x - 2.0)
+            .map(|c| c.id)
+            .collect();
+        let (from, to) = (pos2(tl.min.x + 2.0, y), pos2(tl.max.x - 2.0, y));
+        h.hover_at(from);
+        right(&mut h, from, true);
+        h.step();
+        h.hover_at(to);
+        h.step();
+        right(&mut h, to, false);
+        h.run_steps(2);
+        let s = h.state().engine.session();
+        assert!(on_lane.iter().all(|c| s.find_clip(*c).is_none()), "a clip on the dragged lane survived");
+    }
+
     #[test]
     fn fade_drag_ranges_handle_empty_short_and_saturated_clips() {
         let mut c = Clip::audio(ClipId(1), "test", soundcraft_model::SourceId(1), 0, 100, 1);
@@ -4545,33 +4715,52 @@ mod tests {
         h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Middle, pressed, modifiers: Default::default() });
     }
 
-    /// Scroll gained by holding the middle button `off` points below the anchor (negative: above) for 30 frames.
-    fn autoscrolled(off: f32, start_y: f32) -> f32 {
-        let mut h = harness(40);
-        h.state_mut().edit_layout.scroll_y = start_y;
-        h.step();
-        let a = pos2(timeline(&h).min.x + 100.0, timeline(&h).center().y);
-        h.hover_at(a);
-        middle(&mut h, a, true);
-        h.step();
-        h.hover_at(a + vec2(0.0, off));
-        h.run_steps(30);
-        let got = h.state().edit_layout.scroll_y - start_y;
-        middle(&mut h, a + vec2(0.0, off), false);
-        h.step();
-        let after = h.state().edit_layout.scroll_y;
-        h.run_steps(10);
-        assert_eq!(h.state().edit_layout.scroll_y, after, "kept scrolling after the release");
-        got
+    #[test]
+    fn a_sideways_grab_stays_on_its_line_until_pushed_off() {
+        let o = pos2(100.0, 100.0);
+        let mut g = (o, GrabLock::Undecided, 0.0);
+        assert_eq!(grab_step(&mut g, o, o + vec2(3.0, 1.0)), vec2(0.0, 0.0));
+        assert_eq!(grab_step(&mut g, o + vec2(3.0, 1.0), o + vec2(20.0, 2.0)), vec2(20.0, 0.0));
+        // A wobble up and down is ignored.
+        assert_eq!(grab_step(&mut g, o + vec2(20.0, 2.0), o + vec2(60.0, 15.0)), vec2(40.0, 0.0));
+        assert_eq!(g.1, GrabLock::Across);
+        // A deliberate push down frees it.
+        grab_step(&mut g, o + vec2(60.0, 15.0), o + vec2(60.0, 60.0));
+        assert_eq!(g.1, GrabLock::Free);
+        assert_eq!(grab_step(&mut g, o + vec2(60.0, 60.0), o + vec2(70.0, 80.0)), vec2(10.0, 20.0));
+        // An upright start keeps the time instead.
+        let mut g = (o, GrabLock::Undecided, 0.0);
+        assert_eq!(grab_step(&mut g, o, o + vec2(2.0, 30.0)), vec2(0.0, 30.0));
     }
 
     #[test]
-    fn middle_hold_autoscroll_is_symmetric() {
-        let down = autoscrolled(80.0, 400.0);
-        let up = autoscrolled(-80.0, 400.0);
-        assert!(down > 50.0, "down {down}");
-        assert!(up < -50.0, "up {up}");
-        assert!((down + up).abs() < down * 0.1, "down {down} up {up}");
+    fn holding_the_middle_button_drags_the_view() {
+        let mut h = harness(40);
+        h.state_mut().edit_layout.scroll_y = 400.0;
+        h.step();
+        let scroll0 = h.state().engine.session().edit.zoom.scroll;
+        let a = pos2(timeline(&h).min.x + 300.0, timeline(&h).center().y);
+        h.hover_at(a);
+        middle(&mut h, a, true);
+        h.step();
+        // Dragged up and left: the view moves down the tracks and later in time.
+        let b = a + vec2(-100.0, -60.0);
+        let sel = h.state().engine.session().edit.selection;
+        h.hover_at(b);
+        h.step();
+        assert!(h.state().gesture.is_none(), "the grab started a lane gesture");
+        middle(&mut h, b, false);
+        h.step();
+        assert_eq!(h.state().engine.session().edit.selection, sel, "the grab made a selection");
+        h.step();
+        let dy = h.state().edit_layout.scroll_y - 400.0;
+        assert!((dy - 60.0).abs() < 1.0, "scrolled {dy}");
+        assert!(h.state().engine.session().edit.zoom.scroll > scroll0, "no pan across");
+        // Released: moving on does nothing.
+        let after = h.state().edit_layout.scroll_y;
+        h.hover_at(b + vec2(0.0, -50.0));
+        h.run_steps(5);
+        assert_eq!(h.state().edit_layout.scroll_y, after, "kept scrolling after the release");
     }
 
     #[test]
