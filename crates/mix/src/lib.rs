@@ -128,7 +128,7 @@ pub fn instance_slots(s: &Session) -> Vec<InstanceSpec> {
             if let Some(ins) = ins
                 && is_third_party(&ins.plugin)
             {
-                out.push(InstanceSpec { track: t.id, slot: i, id: ins.plugin.clone(), ch, state: None });
+                out.push(InstanceSpec { track: t.id, slot: i, id: ins.plugin.clone(), ch: t.insert_channels(i, ch), state: None });
             }
         }
         if let Some(ins) = &t.instrument
@@ -685,6 +685,7 @@ impl MixEngine {
             }
             strip.plugins.resize_with(t.mixer.inserts.len(), || None);
             for (idx, (slot, ins)) in strip.plugins.iter_mut().zip(t.mixer.inserts.iter()).enumerate() {
+                let ch = t.insert_channels(idx, ch);
                 match ins {
                     Some(i) if slot.as_ref().is_none_or(|p| p.id != i.plugin || p.ch != ch) || cx.waiting(t.id, idx) => {
                         let old = slot.take();
@@ -1058,10 +1059,19 @@ impl MixEngine {
             },
             _ => return,
         };
+        let widened = t.widens_at().is_some();
         let mut start = 0;
         while start < frames {
             let (at, end) = pan_segment(s, t, pos, start, frames);
-            let spec = PanSpec { stereo: [pan_at(s, t, 0, at), pan_at(s, t, 1, at)], surround: t.mixer.surround.as_ref() };
+            // A widened mono track keeps its one panner.
+            let stereo = if widened {
+                // Centre: hard left and right; panned: the far side closes in (hard left: both left).
+                let p = pan_at(s, t, 0, at).clamp(-1.0, 1.0);
+                if p <= 0.0 { [-1.0, 1.0 + 2.0 * p] } else { [2.0 * p - 1.0, 1.0] }
+            } else {
+                [pan_at(s, t, 0, at), pan_at(s, t, 1, at)]
+            };
+            let spec = PanSpec { stereo, surround: t.mixer.surround.as_ref() };
             let m = build_matrix(src_fmt, src.len(), dst_fmt, dst.len(), &spec, law);
             apply_matrix_span(src, start..end, dst, &m, 1.0);
             start = end;
@@ -1206,7 +1216,18 @@ fn process_strip(
     }
     let mut gr = 0.0f32;
     let mut latency = 0usize;
+    // A mono track with a mono-in/stereo-out insert: one channel up to it, then both sides.
+    let widens = t.widens_at();
+    let mut width = if widens.is_some() { 1 } else { strip.buf.len() };
     for (i, ins) in t.mixer.inserts.iter().enumerate() {
+        if widens == Some(i) {
+            if let [l, r, ..] = strip.buf.as_mut_slice()
+                && let (Some(l), Some(r)) = (l.get(..frames), r.get_mut(..frames))
+            {
+                r.copy_from_slice(l);
+            }
+            width = strip.buf.len();
+        }
         let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
         if !ins.active || ins.bypass || slot.failed {
             continue;
@@ -1214,7 +1235,8 @@ fn process_strip(
         apply_params(s, slot, ins, t, i, pos);
         slot.plugin.set_transport(&transport);
         feed_sidechain(slot, ins, sidechains);
-        if !run_insert(slot, ins.delta, &mut strip.buf, frames) {
+        let Some(buf) = strip.buf.get_mut(..width) else { continue };
+        if !run_insert(slot, ins.delta, buf, frames) {
             strip.failures.record(i);
             continue;
         }
@@ -1595,6 +1617,8 @@ fn strip_channels(t: &Track, main_ch: usize) -> usize {
     match t.kind {
         TrackKind::Master => main_ch,
         TrackKind::Instrument => t.channels().clamp(2, MAX_CHANNELS),
+        // A mono track with a mono-in/stereo-out insert carries both sides.
+        _ if t.widens_at().is_some() => 2,
         _ => t.channels().clamp(1, MAX_CHANNELS),
     }
 }
@@ -2754,6 +2778,25 @@ mod tests {
         let expect = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
         assert!((out[0][1000] - expect).abs() < 1e-3, "{}", out[0][1000]);
         assert!((out[1][1000] - expect).abs() < 1e-3);
+    }
+
+    #[test]
+    fn mono_track_widens_at_a_mono_in_stereo_out_insert() {
+        let (mut s, t) = session_with_dc(0.5, 4800);
+        let mut ins = Insert::new("does-not-exist");
+        ins.stereo = true;
+        s.track_mut(t).unwrap().mixer.inserts[1] = Some(ins);
+        assert_eq!(s.track(t).unwrap().widens_at(), Some(1));
+        assert_eq!(strip_channels(s.track(t).unwrap(), 2), 2);
+        assert_eq!(s.track(t).unwrap().insert_channels(0, 2), 1);
+        // Stereo from the insert on: both sides at full level, no mono pan law.
+        let out = render_range(&s, Range::new(0, 4800), 512);
+        assert!((out[0][1000] - 0.5).abs() < 1e-3, "{}", out[0][1000]);
+        assert!((out[1][1000] - 0.5).abs() < 1e-3, "{}", out[1][1000]);
+        // The one panner moves the pair: hard left puts it all on the left.
+        s.track_mut(t).unwrap().mixer.pan = vec![-1.0];
+        let out = render_range(&s, Range::new(0, 4800), 512);
+        assert!(out[0][1000] > out[1][1000] * 2.0, "{} {}", out[0][1000], out[1][1000]);
     }
 
     #[test]

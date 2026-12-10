@@ -817,6 +817,16 @@ pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, oc
         if ui.checkbox(&mut { printing }, "Print on record").clicked() {
             run_pick(app, ui, "mix.insert_print", json!({"track": id.0, "slot": slot}));
         }
+        let mono = app.engine.session().track(id).is_some_and(|t| t.channels() == 1);
+        let stereo = app.engine.session().track(id).and_then(|t| t.mixer.inserts.get(slot)).and_then(Option::as_ref).is_some_and(|i| i.stereo);
+        if mono
+            && ui
+                .checkbox(&mut { stereo }, "Mono In, Stereo Out")
+                .on_hover_text("Run this plugin in stereo: the track stays mono before it and is stereo from it on")
+                .clicked()
+        {
+            run_pick(app, ui, "mix.insert_stereo", json!({"track": id.0, "slot": slot}));
+        }
         if ui.button("no insert").clicked() {
             run_pick(app, ui, "mix.insert_remove", json!({"track": id.0, "slot": slot}));
         }

@@ -97,6 +97,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("mix.insert_bypass", "Bypass Insert", [], None, "{track?, slot, value?: bool}", has_selection, insert_bypass),
         cmd!("mix.insert_sidechain", "Set Insert Sidechain", [], None, "{track?, slot, bus?: id|name|null}", has_selection, insert_sidechain),
         cmd!("mix.insert_print", "Print Insert on Record", [], None, "{track?, slot, value?: bool}", has_selection, insert_print),
+        cmd!("mix.insert_stereo", "Insert Mono In, Stereo Out", [], None, "{track?, slot, value?: bool}", has_selection, insert_stereo),
         cmd!(
             noundo "mix.insert_delta",
             "Delta Monitor Insert",
@@ -389,6 +390,19 @@ fn insert_print(e: &mut Engine, p: &Value) -> Result<Value> {
         s.track_mut(t).and_then(|tr| tr.mixer.inserts.get_mut(slot)).and_then(Option::as_mut).ok_or_else(|| bad("mix.insert_print", "empty slot"))?;
     ins.print = val.unwrap_or(!ins.print);
     Ok(json!({"print": ins.print}))
+}
+
+/// On a mono track: the insert takes mono in and gives stereo out (the track is stereo from it on).
+fn insert_stereo(e: &mut Engine, p: &Value) -> Result<Value> {
+    let (t, slot) = track_slot(e, p, "mix.insert_stereo", INSERT_SLOTS)?;
+    let val = p.get("value").and_then(Value::as_bool);
+    let tr = e.session_mut().track_mut(t).ok_or_else(|| bad("mix.insert_stereo", "no track"))?;
+    if tr.channels() != 1 {
+        return Err(bad("mix.insert_stereo", "only on a mono track"));
+    }
+    let ins = tr.mixer.inserts.get_mut(slot).and_then(Option::as_mut).ok_or_else(|| bad("mix.insert_stereo", "empty slot"))?;
+    ins.stereo = val.unwrap_or(!ins.stereo);
+    Ok(json!({"stereo": ins.stereo}))
 }
 
 /// Sets (or, with no/null/"none" `bus`, clears) the bus an insert takes its sidechain from.

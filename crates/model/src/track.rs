@@ -309,6 +309,25 @@ impl Track {
         self.format.channels()
     }
 
+    /// On a mono audio or aux track, the first insert that takes mono in and gives stereo out
+    /// ([`crate::Insert::stereo`]): the track runs mono before it and stereo from it on.
+    pub fn widens_at(&self) -> Option<usize> {
+        if self.channels() != 1 || !matches!(self.kind, TrackKind::Audio | TrackKind::Aux) {
+            return None;
+        }
+        self.mixer.inserts.iter().position(|i| i.as_ref().is_some_and(|i| i.stereo))
+    }
+
+    /// The channels insert `slot` runs with on a mono track that widens (1 before the widening
+    /// insert, 2 from it on); `strip` otherwise.
+    pub fn insert_channels(&self, slot: usize, strip: usize) -> usize {
+        match self.widens_at() {
+            Some(w) if slot < w => 1,
+            Some(_) => 2,
+            None => strip,
+        }
+    }
+
     pub fn playlist(&self) -> Option<&Playlist> {
         self.playlists.get(self.active_playlist)
     }
