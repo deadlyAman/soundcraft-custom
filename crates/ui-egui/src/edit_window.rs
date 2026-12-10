@@ -81,12 +81,6 @@ pub struct EditLayout {
     /// Middle-button grab: press point, axis lock, and the off-axis motion swallowed by the lock.
     #[serde(skip)]
     grab: (Pos2, GrabLock, f32),
-    /// Right-button erase: where the pointer was last frame while the button is held over clips.
-    #[serde(skip)]
-    erasing: Option<Pos2>,
-    /// The right-button press deleted something: its release opens no menu.
-    #[serde(skip)]
-    erased: bool,
 }
 
 impl EditLayout {
@@ -461,7 +455,6 @@ fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
         }
     }
     grab_pan(app, ui, area, tl);
-    right_erase(app, ui, tl);
     let (delta, zoom, pointer, scrolling) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos(), i.is_scrolling()));
     let mut swipe = if scrolling { app.edit_layout.swipe } else { egui::Vec2::ZERO };
     if swipe.max_elem() < 6.0 {
@@ -565,57 +558,6 @@ fn grab_step(grab: &mut (Pos2, GrabLock, f32), last: Pos2, p: Pos2) -> egui::Vec
         }
         GrabLock::Free => d,
     }
-}
-
-/// Right button over the playlist: a click deletes the clip under the pointer, and holding it while
-/// dragging deletes every clip the pointer passes over. On empty space (or a lane showing
-/// automation) it does nothing here, and the lane's menu opens as before.
-fn right_erase(app: &mut SoundApp, ui: &Ui, tl: Rect) {
-    let (pressed, down, pointer) =
-        ui.input(|i| (i.pointer.button_pressed(egui::PointerButton::Secondary), i.pointer.secondary_down(), i.pointer.hover_pos()));
-    if pressed {
-        app.edit_layout.erased = false;
-        app.edit_layout.erasing = pointer.filter(|p| tl.contains(*p) && app.gesture.is_none() && ui.rect_contains_pointer(tl));
-    }
-    let Some(last) = app.edit_layout.erasing else { return };
-    let Some(p) = pointer.filter(|_| down) else {
-        app.edit_layout.erasing = None;
-        return;
-    };
-    // Every few points along the way since last frame, so a fast drag skips no clip.
-    let steps = ((p - last).length() / 4.0).ceil().max(1.0) as usize;
-    let mut doomed: Vec<ClipId> = Vec::new();
-    {
-        let s = app.engine.session();
-        for k in 0..=steps {
-            let q = last + (p - last) * (k as f32 / steps as f32);
-            if !tl.contains(q) {
-                continue;
-            }
-            let Some(track) = app.edit_layout.rows.iter().find_map(|(id, r)| {
-                let t = s.track(TrackId(*id))?;
-                // The track's main lane only, not its automation rows under it.
-                (q.y >= r[1] && q.y < r[1] + t.height.points()).then_some(t)
-            }) else {
-                continue;
-            };
-            if shown_automation(track).is_some() {
-                continue;
-            }
-            if let Some(c) = clip_at(track, sample_at(s, tl, q.x).max(0))
-                && !doomed.contains(&c.id)
-            {
-                doomed.push(c.id);
-            }
-        }
-    }
-    if !doomed.is_empty() {
-        let ids: Vec<u64> = doomed.iter().map(|c| c.0).collect();
-        let _ = app.run("edit.select", json!({"clips": ids}));
-        let _ = app.run("edit.clear", json!({}));
-        app.edit_layout.erased = true;
-    }
-    app.edit_layout.erasing = Some(p);
 }
 
 fn pan(app: &mut SoundApp, px: f64) {
@@ -1271,7 +1213,7 @@ fn auto_lane_body(
 /// Pointer editing on a lane under the track: breakpoints, pencil, and the selection.
 fn auto_lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, param: &AutoParam, lane: Rect, tl: Rect, n: usize) {
     let resp = ui.interact(lane, ui.id().with(("alane", track.id.0, n)), Sense::click_and_drag());
-    if app.edit_layout.erasing.is_some() || app.edit_layout.autoscroll.is_some() || ui.input(|i| i.pointer.middle_down()) {
+    if app.edit_layout.autoscroll.is_some() || ui.input(|i| i.pointer.middle_down()) {
         return;
     }
     let s = app.engine.session_arc();
@@ -2634,11 +2576,11 @@ fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, 
                 let _ = app.run("automation.set_point", json!({"track": track.id.0, "param": param.id(), "at": at, "value": value}));
             }
         }
-    } else if !app.edit_layout.erased {
+    } else {
         resp.context_menu(|ui| clip_context_menu(app, ui, menu_clip));
     }
-    // The right button is erasing clips, or the middle one grabs the view: no lane drag starts from either.
-    if app.edit_layout.erasing.is_some() || app.edit_layout.autoscroll.is_some() || ui.input(|i| i.pointer.middle_down()) {
+    // The middle button grabs the view: no lane drag starts from it.
+    if app.edit_layout.autoscroll.is_some() || ui.input(|i| i.pointer.middle_down()) {
         return;
     }
     // Before the pointer-position bail-out below: the box sits over the lane, so the lane is not hovered.
@@ -3934,60 +3876,6 @@ mod tests {
         quick_drag(&mut h, grab, grab + vec2(40.0, 0.0));
         let after = h.state().engine.session().find_clip(clip.id).unwrap().1.clone();
         assert_eq!(after.start - clip.start, by, "the clip trails the pointer");
-    }
-
-    fn right(h: &mut Harness<SoundApp>, pos: Pos2, pressed: bool) {
-        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
-    }
-
-    fn clip_count(h: &Harness<SoundApp>) -> usize {
-        h.state().engine.session().tracks.iter().map(|t| t.clips().len()).sum()
-    }
-
-    #[test]
-    fn a_right_click_deletes_the_clip_under_the_pointer() {
-        let mut h = smart_demo();
-        let tl = timeline(&h);
-        let (clip, lane) = clip_on_screen(&h, |xs, xe| xe - xs > 40.0 && xs > tl.min.x + 10.0 && xe < tl.max.x - 10.0);
-        let s = h.state().engine.session();
-        let at = pos2((x_of(s, tl, clip.start) + x_of(s, tl, clip.end())) / 2.0, lane.center().y);
-        let n = clip_count(&h);
-        h.hover_at(at);
-        right(&mut h, at, true);
-        h.step();
-        right(&mut h, at, false);
-        h.run_steps(2);
-        assert!(h.state().engine.session().find_clip(clip.id).is_none(), "the clip is still there");
-        assert_eq!(clip_count(&h), n - 1, "more than the one clip went");
-    }
-
-    #[test]
-    fn a_right_drag_deletes_every_clip_it_passes() {
-        let mut h = smart_demo();
-        let tl = timeline(&h);
-        let (clip, lane) = clip_on_screen(&h, |xs, xe| xe - xs > 40.0 && xs > tl.min.x + 10.0 && xe < tl.max.x - 10.0);
-        let s = h.state().engine.session();
-        let y = lane.center().y;
-        let on_lane: Vec<ClipId> = s
-            .tracks
-            .iter()
-            .find(|t| t.clips().iter().any(|c| c.id == clip.id))
-            .unwrap()
-            .clips()
-            .iter()
-            .filter(|c| x_of(s, tl, c.end()) > tl.min.x + 2.0 && x_of(s, tl, c.start) < tl.max.x - 2.0)
-            .map(|c| c.id)
-            .collect();
-        let (from, to) = (pos2(tl.min.x + 2.0, y), pos2(tl.max.x - 2.0, y));
-        h.hover_at(from);
-        right(&mut h, from, true);
-        h.step();
-        h.hover_at(to);
-        h.step();
-        right(&mut h, to, false);
-        h.run_steps(2);
-        let s = h.state().engine.session();
-        assert!(on_lane.iter().all(|c| s.find_clip(*c).is_none()), "a clip on the dragged lane survived");
     }
 
     #[test]
