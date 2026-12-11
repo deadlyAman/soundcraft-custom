@@ -10,6 +10,7 @@
 //! | `Autosave`  | autosaved copies of unsaved work                                 |
 //! | `Cache`     | the saved plugin scan (`plugin-cache.json`)                      |
 //! | `Logs`      | `soundcraft.log` and its rotations                               |
+//! | `Temp`      | unzipped sessions, and scratch space while zipping one           |
 //!
 //! `ui.json` stays in the per-user settings folder (`%APPDATA%/SoundCraft`): it holds the root
 //! itself, so it must be readable before the root is known. Nothing here is ever deleted: moving the
@@ -25,6 +26,7 @@ pub const SETTINGS: &str = "Settings";
 pub const AUTOSAVE: &str = "Autosave";
 pub const CACHE: &str = "Cache";
 pub const LOGS: &str = "Logs";
+pub const TEMP: &str = "Temp";
 
 /// Written in the root once the old settings folder was copied, so a later start does not bring back
 /// autosaves that were recovered or discarded since.
@@ -41,6 +43,7 @@ pub struct DataDirs {
     pub autosave: PathBuf,
     pub cache: PathBuf,
     pub logs: PathBuf,
+    pub temp: PathBuf,
 }
 
 /// `Documents/Soundcraft` in the user's home folder (empty in the browser, which has no folders).
@@ -67,6 +70,7 @@ impl DataDirs {
             autosave: root.join(AUTOSAVE),
             cache: root.join(CACHE),
             logs: root.join(LOGS),
+            temp: root.join(TEMP),
             root,
         }
     }
@@ -77,8 +81,8 @@ impl DataDirs {
         DataDirs::new(if r.is_empty() { default_root() } else { PathBuf::from(r) })
     }
 
-    fn all(&self) -> [&Path; 7] {
-        [&self.projects, &self.presets, &self.templates, &self.settings, &self.autosave, &self.cache, &self.logs]
+    fn all(&self) -> [&Path; 8] {
+        [&self.projects, &self.presets, &self.templates, &self.settings, &self.autosave, &self.cache, &self.logs, &self.temp]
     }
 
     /// Creates the root and every subfolder (existing ones are left alone).

@@ -372,6 +372,27 @@ fn has_function(n: &MenuNode, extra: &[(&str, &str)]) -> bool {
     if n.children.is_empty() { command_for_path(&n.path, extra).is_some() } else { n.children.iter().any(|c| has_function(c, extra)) }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+const SAVE_AS: &str = "File > Save Session As...";
+
+/// File > Save Session As: a normal session folder, or one zip file of it.
+#[cfg(not(target_arch = "wasm32"))]
+fn save_as_menu(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str, &str)]) {
+    let (enabled, _) = item_state(app, &n.path, command_for_path(&n.path, extra).as_deref());
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.menu_button("Save Session As", |ui| {
+            if ui.button("SoundCraft (.scraft)…").clicked() {
+                invoke_menu(app, "session.save_as", &n.path);
+                ui.close();
+            }
+            if ui.button("Zip Session (.zip)…").clicked() {
+                crate::zip_session::pick_and_save(app);
+                ui.close();
+            }
+        });
+    });
+}
+
 const OPEN_FROM_TEMPLATE: &str = "File > New > Open from Template...";
 
 /// File > New > Open from Template: a submenu (opens on hover) of the templates in the Templates
@@ -405,6 +426,11 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
     }
     if n.path == OPEN_FROM_TEMPLATE {
         template_menu(app, ui, n, extra);
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if n.path == SAVE_AS {
+        save_as_menu(app, ui, n, extra);
         return;
     }
     if !n.children.is_empty() {
@@ -630,6 +656,11 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     }
     if let Some(v) = crate::extra_windows::run(app, id, p).or_else(|| crate::preferences::run(app, id, p)) {
         return Some(Ok(v));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if id == "session.save_zip" {
+        let Some(path) = p.get("path").and_then(Value::as_str) else { return Some(Err("session.save_zip: `path` required".into())) };
+        return Some(crate::zip_session::save(app, path).map(|()| json!({"path": path})));
     }
     if id == "ui.audio_device" {
         return Some(crate::windows::audio_device_command(app, p));

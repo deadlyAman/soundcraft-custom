@@ -75,6 +75,8 @@ pub struct Dialogs {
     /// Where Save Session As starts (Setup › Preferences…), and the open project save prompt's fields.
     pub project_defaults: crate::preferences::ProjectDefaults,
     pub project: Option<crate::preferences::ProjectSave>,
+    /// The unpacked folder of the zip the open session came from.
+    pub zip_home: Option<std::path::PathBuf>,
 }
 
 impl Dialogs {
@@ -187,6 +189,16 @@ impl Dialogs {
                 key: "path".into(),
             },
             "session.save" if e.path.is_some() => return false,
+            // An import from a zip is saved into the unpacked folder, so it goes into the zip.
+            "session.save" | "session.save_as" if e.path.is_none() && self.zip_home.is_some() => {
+                let dir = e.session().folder.clone().or_else(|| self.zip_home.clone()).unwrap_or_default();
+                Dialog::PathPrompt {
+                    cmd: "session.save_as".into(),
+                    title: "Save Session As".into(),
+                    path: dir.join(format!("{name}.scraft")).to_string_lossy().into_owned(),
+                    key: "path".into(),
+                }
+            }
             "session.save" | "session.save_as" | "session.save_copy" => Dialog::PathPrompt {
                 cmd: if id == "session.save_copy" { id } else { "session.save_as" }.into(),
                 title: "Save Session As".into(),
@@ -433,7 +445,7 @@ pub fn join_bounce_path(dir: &str, name: &str, format: &str) -> String {
 }
 
 /// Extensions a save prompt hides from its Name field.
-const SAVE_EXTS: &[&str] = &["scraft", "mid", "musicxml", "svg", "scgrp", "txt", "wav", "aif", "aiff", "flac", "mp3"];
+const SAVE_EXTS: &[&str] = &["scraft", "mid", "musicxml", "svg", "scgrp", "txt", "zip", "wav", "aif", "aiff", "flac", "mp3"];
 
 /// A save path as its prompt shows it: the folder, the name, and the hidden extension (with its dot,
 /// or empty when the name has none the app writes).
@@ -507,6 +519,18 @@ pub fn start_open(app: &mut SoundApp, path: String) {
         return;
     }
     if crate::bounce::refuses_session_switch(app) {
+        return;
+    }
+    // A session is open from here on: its `Temp` folder exists.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(d) = &app.data_dirs
+        && let Err(e) = std::fs::create_dir_all(&d.temp)
+    {
+        log::warn!("{}: {e}", d.temp.display());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::zip_session::is_zip(&path) {
+        crate::zip_session::open(app, path);
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -651,6 +675,8 @@ fn opening_window(app: &mut SoundApp, ctx: &egui::Context) {
 /// Show the open dialog, if any.
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     opening_window(app, ctx);
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::zip_session::window(app, ctx);
     xpitch_window(app, ctx);
     audiosuite_window(app, ctx);
     crate::bounce::show(app, ctx);

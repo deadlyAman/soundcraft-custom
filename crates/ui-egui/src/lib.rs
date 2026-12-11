@@ -39,6 +39,8 @@ pub mod video_window;
 pub mod waveform;
 pub mod widgets;
 pub mod windows;
+#[cfg(not(target_arch = "wasm32"))]
+mod zip_session;
 
 use serde_json::{Value, json};
 use soundcraft_engine::{Engine, TransportRequest};
@@ -423,6 +425,8 @@ pub struct SoundApp {
     pub(crate) xpitch_ask: Option<(String, &'static str)>,
     /// That answer, kept for the open that follows it.
     pub(crate) xpitch_choice: Option<bool>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) zip: Option<zip_session::ZipJob>,
     pub(crate) drop_preview: file_drop::DropPreview,
     sample_reads: Vec<sampler_window::SampleRead>,
     synthetic_grace: u32,
@@ -557,6 +561,8 @@ impl SoundApp {
             opening: None,
             xpitch_ask: None,
             xpitch_choice: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            zip: None,
             drop_preview: file_drop::DropPreview::default(),
             sample_reads: Vec::new(),
             synthetic_grace: 0,
@@ -632,6 +638,13 @@ impl SoundApp {
                 if replacing || (id.starts_with("session.save") && !self.engine.is_dirty()) {
                     self.release_autosave(false);
                 }
+                if replacing || matches!(id, "session.save" | "session.save_as") {
+                    self.note_zip_home(self.engine.path.clone().as_deref());
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if matches!(id, "session.save" | "session.save_as" | "session.collect_audio") {
+                    zip_session::update(self);
+                }
                 if id == "app.quit" {
                     self.quit_requested = true;
                 }
@@ -659,6 +672,22 @@ impl SoundApp {
                 Err(e.to_string())
             }
         }
+    }
+
+    /// Remembers whether the open session's file `path` is in an unpacked zip.
+    fn note_zip_home(&mut self, path: Option<&str>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.dialogs.zip_home = path.and_then(|p| zip_session::origin(std::path::Path::new(p))).map(|(dir, _)| dir);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = path;
+    }
+
+    /// Waits for a zip still being written.
+    pub fn finish_zip(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        zip_session::finish(self);
     }
 
     /// The stored parameter values of every insert whose plugin editor is open.
@@ -707,6 +736,7 @@ impl SoundApp {
         }
         let missing = soundcraft_engine::io::install_opened(&mut self.engine, opened);
         self.release_autosave(false);
+        self.note_zip_home(Some(path));
         if preferences::starts_fresh_views("session.open", &json!({ "path": path })) {
             self.apply_saved_edit_views();
         }
@@ -1133,6 +1163,7 @@ impl SoundApp {
     fn queue_autosave(&mut self, root: std::path::PathBuf) {
         self.autosaved_rev = self.engine.revision;
         let w = self.autosaver.get_or_insert_with(|| soundcraft_engine::autosave::Autosaver::new(root));
+        w.set_zip_home(self.dialogs.zip_home.clone());
         w.write(self.engine.session_arc(), self.engine.path.clone(), self.take_plan.clone());
     }
 
@@ -1163,11 +1194,13 @@ impl SoundApp {
     /// launch, unless the user quit with SoundCraft's Quit; a take still recording is finished
     /// and always stays.
     pub fn close_autosave(&mut self) {
+        self.finish_zip();
         let recording = self.engine.transport.recording;
         if recording {
             self.stop_play();
         }
-        let keep = self.engine.is_dirty() && (recording || !self.quit_requested);
+        // A zipped session left unsaved is asked about at the next start, even after Don't Save.
+        let keep = self.engine.is_dirty() && (recording || !self.quit_requested || self.dialogs.zip_home.is_some());
         if keep {
             self.capture_plugin_states();
             self.write_autosave();
@@ -1202,6 +1235,7 @@ impl SoundApp {
         self.close_autosave();
         match soundcraft_engine::autosave::recover(&mut self.engine, left) {
             Ok(missing) => {
+                self.dialogs.zip_home.clone_from(&left.zip_home);
                 if self.write_autosave() {
                     soundcraft_engine::autosave::discard(left);
                 }

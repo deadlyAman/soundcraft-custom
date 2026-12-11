@@ -102,6 +102,10 @@ impl eframe::App for App {
         self.0.show(ui, frame);
     }
     fn on_exit(&mut self) {
+        // A zip being updated is finished first: the watchdog below would cut it off.
+        for app in self.0.sessions() {
+            app.finish_zip();
+        }
         let t = std::time::Instant::now();
         // Whatever blocks below (a plugin, a driver), the process ends and the audio with it.
         std::thread::spawn(|| {
@@ -167,7 +171,7 @@ fn open_path(app: &mut SoundApp, p: &str) {
 
 fn is_session_path(p: &str) -> bool {
     let lower = p.to_ascii_lowercase();
-    lower.ends_with(".scraft") || lower.ends_with(".ptx") || lower.ends_with(".flp")
+    lower.ends_with(".scraft") || lower.ends_with(".ptx") || lower.ends_with(".flp") || lower.ends_with(".zip")
 }
 
 /// The folders and plugin scan every session tab shares: set on each tab's app as it is made.
@@ -268,7 +272,7 @@ fn services(ctx: egui::Context) -> Services {
         pick_open: Some(Box::new(|purpose: &str, _exts: &[&str]| {
             let d = rfd::FileDialog::new();
             let d = match purpose {
-                "session.open" => d.add_filter("Sessions", &["scraft", "ptx", "flp"]),
+                "session.open" => d.add_filter("Sessions", &["scraft", "ptx", "flp", "zip"]),
                 "session.new_from_template" => d.add_filter("SoundCraft Session", &["scraft"]),
                 "file.import_midi" => d.add_filter("MIDI", &["mid", "midi", "smf"]),
                 _ => d.add_filter(
@@ -282,6 +286,7 @@ fn services(ctx: egui::Context) -> Services {
             let path = std::path::Path::new(default);
             let mut d = match purpose {
                 "file.bounce_mix" => rfd::FileDialog::new().add_filter("Audio", &["wav", "aif", "aiff", "flac"]),
+                "session.save_zip" => rfd::FileDialog::new().add_filter("Zip Session", &["zip"]),
                 _ => rfd::FileDialog::new().add_filter("SoundCraft Session", &["scraft"]),
             };
             if let Some(dir) = path.parent().filter(|dir| dir.is_dir()) {

@@ -4488,6 +4488,7 @@ dependencies = [
  "soundcraft-vst3-host",
  "toml 1.1.6+spec-1.1.0",
  "ureq",
+ "zip",
 ]
 
 [[package]]
@@ -6731,6 +6732,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e49ade69c4434c55dd651d36fe05f38e0578db948b773cbc01c48c4b5e560692"
 dependencies = [
  "crc32fast",
+ "flate2",
  "indexmap",
  "memchr",
  "nix",

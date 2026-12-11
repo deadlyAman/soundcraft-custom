@@ -1230,6 +1230,11 @@ pub fn save_copy(e: &Engine, path: &str) -> Result<usize> {
     write_session(e.session(), path, true).map(|(_, n, _)| n)
 }
 
+/// [`save_session_copy`] of a session on its own, for a worker thread (zipped sessions).
+pub fn save_session_snapshot(session: &Session, path: &str) -> Result<usize> {
+    write_session(session, path, false).map(|(_, n, _)| n)
+}
+
 /// File › Save Session Copy In: a normal session folder that does not rename, retarget or
 /// clean the session that stays open.
 pub fn save_session_copy(e: &Engine, path: &str) -> Result<usize> {

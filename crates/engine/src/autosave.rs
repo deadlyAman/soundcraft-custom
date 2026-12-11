@@ -14,6 +14,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 const SESSION: &str = "session.scraft";
 const ORIGIN: &str = "origin";
+/// The unpacked folder of the zip the session came from.
+const ZIP_HOME: &str = "zip";
 const LOCK: &str = "lock";
 /// The plan of a recording still running when the folder was written.
 const RECORDING: &str = "recording.json";
@@ -30,6 +32,7 @@ pub struct Autosaver {
 
 enum Job {
     Write(Arc<Session>, Option<String>, Option<Recording>),
+    ZipHome(Option<PathBuf>),
     /// Done with the session's folder: keep it for the next launch, or delete it.
     Close(bool),
     Flush(Sender<std::result::Result<(), String>>),
@@ -40,7 +43,7 @@ impl Autosaver {
     pub fn new(root: PathBuf) -> Autosaver {
         let (tx, rx) = channel();
         let failure = Arc::new(Mutex::new(None));
-        let writer = Writer { root, failure: Arc::clone(&failure), folder: None, pending: None, last: None, written: Ok(()) };
+        let writer = Writer { root, failure: Arc::clone(&failure), zip_home: None, folder: None, pending: None, last: None, written: Ok(()) };
         let thread = std::thread::Builder::new().name("soundcraft-autosave".into()).spawn(move || writer.run(&rx));
         if let Err(e) = &thread {
             report(&failure, format!("{STOPPED}: {e}"));
@@ -52,6 +55,11 @@ impl Autosaver {
     /// recording running in it.
     pub fn write(&self, session: Arc<Session>, origin: Option<String>, recording: Option<Recording>) {
         self.send(Job::Write(session, origin, recording));
+    }
+
+    /// The unzipped folder the sessions written from now on came from.
+    pub fn set_zip_home(&self, dir: Option<PathBuf>) {
+        self.send(Job::ZipHome(dir));
     }
 
     /// Done with the open session's folder: keep it for the next launch, or delete it.
@@ -97,6 +105,7 @@ impl Drop for Autosaver {
 struct Writer {
     root: PathBuf,
     failure: Arc<Mutex<Option<String>>>,
+    zip_home: Option<PathBuf>,
     /// The open session's folder.
     folder: Option<Autosave>,
     /// The newest session not written yet.
@@ -115,6 +124,7 @@ impl Writer {
             };
             match jobs.recv_timeout(wait) {
                 Ok(Job::Write(session, origin, recording)) => self.pending = Some((session, origin, recording)),
+                Ok(Job::ZipHome(dir)) => self.zip_home = dir,
                 Ok(Job::Flush(reply)) => {
                     self.write_pending();
                     let _ = reply.send(self.written.clone());
@@ -147,7 +157,13 @@ impl Writer {
             if self.folder.is_none() {
                 self.folder = Some(Autosave::create(&self.root, &session.name)?);
             }
-            self.folder.as_mut().map_or(Ok(()), |a| a.write(&session, origin.as_deref(), recording.as_ref()))
+            self.folder.as_mut().map_or(Ok(()), |a| {
+                match &self.zip_home {
+                    Some(d) => write_atomically(&a.dir.join(ZIP_HOME), d.to_string_lossy().as_bytes())?,
+                    None => drop(std::fs::remove_file(a.dir.join(ZIP_HOME))),
+                }
+                a.write(&session, origin.as_deref(), recording.as_ref())
+            })
         }));
         self.written = match written {
             Ok(written) => written.map_err(|e| e.to_string()),
@@ -261,6 +277,8 @@ pub struct Leftover {
     pub saved: SystemTime,
     /// A recording was still running in it.
     pub recording: bool,
+    /// The unzipped folder it came from, while that still exists.
+    pub zip_home: Option<PathBuf>,
 }
 
 /// Leftover autosaves under `root`, newest first: folders no open session holds, written after the
@@ -282,7 +300,8 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
                 let text = std::fs::read_to_string(dir.join(SESSION)).unwrap_or_default();
                 let named = serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v.get("name")?.as_str().map(str::to_string));
                 let name = named.unwrap_or_else(|| dir.file_name().unwrap_or_default().to_string_lossy().into_owned());
-                out.push(Leftover { dir, name, origin, saved, recording });
+                let zip_home = std::fs::read_to_string(dir.join(ZIP_HOME)).ok().map(PathBuf::from).filter(|d| d.is_dir());
+                out.push(Leftover { dir, name, origin, saved, recording, zip_home });
             }
             _ => {
                 let _ = std::fs::remove_dir_all(&dir);
