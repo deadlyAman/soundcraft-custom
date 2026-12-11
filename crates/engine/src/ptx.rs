@@ -1535,12 +1535,14 @@ fn apply_tempo(s: &mut Session, t: &PtxTempo, shift: u64) -> String {
 }
 
 /// The audio file for a clip's stem (and the file the session lists for it), with the channel to
-/// take: `Beat.L` / `Beat.R` with no such file are the two sides of one stereo file `Beat`.
+/// take: a `.L` / `.R` clip whose file has no side of its own (`Beat.L` in `Beat.wav`, found by
+/// name or listed by the session) plays that channel of it.
 fn audio_for(dir: &Path, entries: &[String], stem: &str, listed: Option<&str>) -> Option<(PathBuf, Option<usize>)> {
     let side = stem.rsplit_once('.').filter(|(_, x)| *x == "L" || *x == "R");
-    find_audio(dir, entries, stem, listed)
-        .map(|f| (f, None))
-        .or_else(|| side.and_then(|(base, x)| find_audio(dir, entries, base, None).map(|f| (f, Some(usize::from(x == "R"))))))
+    let file = find_audio(dir, entries, stem, listed).or_else(|| side.and_then(|(base, _)| find_audio(dir, entries, base, None)))?;
+    let own_side = file.file_stem().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".L") || n.ends_with(".R"));
+    let pick = side.filter(|_| !own_side).map(|(_, x)| usize::from(x == "R"));
+    Some((file, pick))
 }
 
 /// An audio file as read for an import.
@@ -1690,7 +1692,6 @@ pub fn open_ptx(e: &mut Engine, path: &str) -> Result<Vec<String>> {
             Some(src) => *src,
             None => {
                 let listed = clip.file.and_then(|f| ptx.files.get(f)).map(String::as_str);
-                // `Beat.L` / `Beat.R` with no such file: the two sides of one stereo file `Beat`.
                 let found = audio_for(&dir, &entries, &stem, listed);
                 let loaded = found.and_then(|(file, pick)| {
                     let (rate, format, mut buf) = match decoded.get(&file)? {
@@ -1704,10 +1705,10 @@ pub fn open_ptx(e: &mut Engine, path: &str) -> Result<Vec<String>> {
                         }
                         Decoded::Failed => return None,
                     };
-                    if let Some(ch) = pick {
-                        if buf.channels.len() < 2 {
-                            return None;
-                        }
+                    // A mono file has no sides: it plays as it is.
+                    if let Some(ch) = pick
+                        && buf.channels.len() >= 2
+                    {
                         buf.channels = vec![buf.channels.swap_remove(ch)];
                     }
                     if !rate_set {
@@ -1804,7 +1805,25 @@ pub fn open_ptx(e: &mut Engine, path: &str) -> Result<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
+    #[test]
+    fn sides_of_a_listed_stereo_file_take_a_channel_each() {
+        let dir = std::env::temp_dir().join(format!("sc-ptx-sides-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entries: Vec<String> = ["Beat.wav", "Vox.L.wav"].map(String::from).to_vec();
+        for f in &entries {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let pick = |stem: &str, listed| audio_for(&dir, &entries, stem, listed).map(|(_, ch)| ch);
+        assert_eq!(pick("Beat.L", Some("Beat.wav")), Some(Some(0)));
+        assert_eq!(pick("Beat.R", Some("Beat.wav")), Some(Some(1)));
+        assert_eq!(pick("Beat.R", None), Some(Some(1)));
+        assert_eq!(pick("Vox.L", Some("Vox.L.wav")), Some(None), "a split file is its side already");
+        assert_eq!(pick("Beat", Some("Beat.wav")), Some(None));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn track_colors_skip_the_default_and_follow_the_track_index() {
         // Track 1 coloured 43, track 0 left on the default, index 9 past the last track.
