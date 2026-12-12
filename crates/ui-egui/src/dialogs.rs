@@ -349,13 +349,14 @@ fn path_key(id: &str) -> Option<&'static str> {
 fn path_dialog(id: &str, home: &str, save_dir: &str, name: &str) -> Option<Dialog> {
     let spec = soundcraft_engine::command_specs().iter().find(|c| c.id == id)?;
     let key = path_key(id)?;
-    let importing = id.contains("import") || id.contains("open");
+    let importing = id.contains("import") || id.contains("open") || id == "track.load_preset";
     let ext = match id {
         "file.export_midi" => ".mid",
         "file.export_sibelius" => ".musicxml",
         "file.print_score" => ".svg",
         "file.export_clip_groups" => ".scgrp",
         "file.export_session_text" => ".txt",
+        "track.save_preset" => ".json",
         _ if id.contains("session") => ".scraft",
         _ => "",
     };
@@ -913,7 +914,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         crate::preferences::project_fields(ui, &app.services, cmd, project, path);
                     } else {
                         let folder = key == "dir";
-                        let opening = !folder && (cmd.contains("import") || cmd.contains("open") || cmd == "session.new_from_template");
+                        let opening = !folder && (cmd.contains("import") || cmd.contains("open") || cmd == "session.new_from_template" || cmd == "track.load_preset");
                         let (mut dir, mut name, ext) = split_save_path(path);
                         let (old_dir, old_name) = (dir.clone(), name.clone());
                         let mut picked = None;

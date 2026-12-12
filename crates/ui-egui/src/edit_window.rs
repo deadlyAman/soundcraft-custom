@@ -1953,6 +1953,39 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         let _ = app.run("track.remove_from_folder", json!({"tracks": selection}));
     }
     ui.separator();
+    if ui.button("Copy Preset").on_hover_text("Plugins, parameters, mixer, automation and look; everything but the name").clicked() {
+        match app.run("track.copy_preset", json!({"track": tid})) {
+            Ok(v) => {
+                app.track_preset = v.get("preset").cloned();
+                app.ui.status = "Copied track preset".into();
+            }
+            Err(e) => app.ui.status = e,
+        }
+        ui.close();
+    }
+    if ui.add_enabled(app.track_preset.is_some(), egui::Button::new("Paste Preset")).clicked() {
+        if let Some(preset) = app.track_preset.clone() {
+            match app.run("track.paste_preset", json!({"tracks": selection, "preset": preset})) {
+                Ok(_) => app.ui.status = format!("Pasted preset on {} track(s)", selection.len()),
+                Err(e) => app.ui.status = e,
+            }
+        }
+        ui.close();
+    }
+    if ui.button("Save as Preset...").clicked() {
+        app.engine.session_mut().edit.selected_tracks = vec![id];
+        app.capture_plugin_states();
+        let _ = app.dialogs.open_for_command(&app.engine, "track.save_preset");
+        ui.close();
+    }
+    if ui.button("Load Preset...").clicked() {
+        if !selection.contains(&tid) || selection.len() <= 1 {
+            app.engine.session_mut().edit.selected_tracks = vec![id];
+        }
+        let _ = app.dialogs.open_for_command(&app.engine, "track.load_preset");
+        ui.close();
+    }
+    ui.separator();
     ui.menu_button("Track Height", |ui| {
         for h in TrackHeight::ALL {
             if ui.button(h.label()).clicked() {

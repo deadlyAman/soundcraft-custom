@@ -461,6 +461,8 @@ pub struct SoundApp {
     /// Copy or Cut ran: put a note on the system clipboard, without which egui-winit sends no
     /// Paste event for Cmd/Ctrl+V.
     pub claim_clipboard: bool,
+    /// Track preset copied from a track's context menu (`track.copy_preset`), pasted onto others.
+    pub track_preset: Option<Value>,
     /// Reset floating-window positions next frame (Window › Arrange).
     pub arrange_request: bool,
     /// Tracks whose automation was touched during this pass (Touch/Latch writing).
@@ -583,6 +585,7 @@ impl SoundApp {
             background: false,
             reset_view: false,
             claim_clipboard: false,
+            track_preset: None,
             arrange_request: false,
             touched: std::collections::HashSet::new(),
             editor_edit_at: None,
@@ -615,7 +618,7 @@ impl SoundApp {
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             return r;
         }
-        if id.starts_with("session.save") || id.starts_with("file.bounce") || id == "track.save_preset" {
+        if id.starts_with("session.save") || id.starts_with("file.bounce") || matches!(id, "track.save_preset" | "track.copy_preset") {
             // Third-party plugins keep state the session can't see: store it first.
             self.capture_plugin_states();
         }

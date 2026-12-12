@@ -59,6 +59,16 @@ pub fn specs() -> Vec<CommandSpec> {
             extract_midi
         ),
         cmd!(noundo "track.save_preset", "Save Track Preset...", ["Track"], None, "{path, track?} — writes the track's type, width, mixer, inserts, sends and instrument as JSON", has_selection, save_preset),
+        cmd!(noundo "track.copy_preset", "Copy Track Preset", [], None, "{track?} — returns {preset}: the track's mixer, plugins with parameters/state, automation and look, all but the name", has_selection, copy_preset),
+        cmd!(
+            "track.paste_preset",
+            "Paste Track Preset",
+            [],
+            None,
+            "{preset, tracks?} — applies a copied preset to each track; names stay",
+            has_selection,
+            paste_preset
+        ),
         cmd!(
             "track.load_preset",
             "Load Track Preset",
@@ -263,26 +273,53 @@ fn extract_midi(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"tracks": out}))
 }
 
+/// Everything about a track except its name and clips: mixer (inserts with their parameters
+/// and plugin state, sends, routing), instrument, automation, look and per-track settings.
+fn preset_of(tr: &Track) -> Value {
+    json!({
+        "format": PRESET_FORMAT,
+        "version": 2,
+        "name": tr.name,
+        "kind": tr.kind.id(),
+        "width": tr.format.label(),
+        "color": tr.color,
+        "height": tr.height,
+        "view": tr.view,
+        "mixer": tr.mixer,
+        "instrument": tr.instrument,
+        "elastic": tr.elastic,
+        "comments": tr.comments,
+        "automation": tr.automation,
+        "ticks_timebase": tr.ticks_timebase,
+        "lanes_open": tr.lanes_open,
+        "shown_lanes": tr.shown_lanes,
+    })
+}
+
 fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     let path = str_param(p, "path").filter(|x| !x.trim().is_empty()).ok_or_else(|| bad("track.save_preset", "`path` required"))?.to_string();
     let t = tracks_required(e, "track.save_preset", p)?;
     let first = *t.first().ok_or_else(|| bad("track.save_preset", "no track"))?;
     let tr = e.session().track(first).ok_or_else(|| bad("track.save_preset", "no track"))?;
-    let preset = json!({
-        "format": PRESET_FORMAT,
-        "version": 1,
-        "name": tr.name,
-        "kind": tr.kind.id(),
-        "width": tr.format.label(),
-        "color": tr.color,
-        "mixer": tr.mixer,
-        "instrument": tr.instrument,
-        "elastic": tr.elastic,
-        "comments": tr.comments,
-    });
-    let text = serde_json::to_string_pretty(&preset).map_err(|err| EngineError::Io(err.to_string()))?;
+    let text = serde_json::to_string_pretty(&preset_of(tr)).map_err(|err| EngineError::Io(err.to_string()))?;
     crate::io::write_file(&path, text.as_bytes())?;
     Ok(json!({"path": path, "track": first}))
+}
+
+/// The preset of the first of `tracks`/`track`, for the caller to hold as a clipboard.
+fn copy_preset(e: &mut Engine, p: &Value) -> Result<Value> {
+    let t = tracks_required(e, "track.copy_preset", p)?;
+    let first = *t.first().ok_or_else(|| bad("track.copy_preset", "no track"))?;
+    let tr = e.session().track(first).ok_or_else(|| bad("track.copy_preset", "no track"))?;
+    Ok(json!({"track": first, "preset": preset_of(tr)}))
+}
+
+fn paste_preset(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "track.paste_preset";
+    let tracks = tracks_required(e, id, p)?;
+    let preset = p.get("preset").ok_or_else(|| bad(id, "`preset` required"))?;
+    apply_preset(e, id, preset, &tracks)?;
+    Ok(json!({"tracks": tracks}))
 }
 
 fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -291,32 +328,68 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, id, p)?;
     let text = crate::io::read_text(&path)?;
     let v: Value = serde_json::from_str(&text).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
+    apply_preset(e, id, &v, &tracks).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
+    Ok(json!({"tracks": tracks}))
+}
+
+/// Applies a preset to `tracks`: all of it but the name. Routing, VCA and arm state stay the
+/// track's own, as does the pan layout when the width differs.
+fn apply_preset(e: &mut Engine, id: &str, v: &Value, tracks: &[TrackId]) -> Result<()> {
     if v.get("format").and_then(Value::as_str) != Some(PRESET_FORMAT) {
-        return Err(EngineError::Io(format!("{path}: not a SoundCraft track preset")));
+        return Err(bad(id, "not a SoundCraft track preset"));
     }
     let mut mixer: soundcraft_model::Mixer =
-        serde_json::from_value(v.get("mixer").cloned().unwrap_or(Value::Null)).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
+        serde_json::from_value(v.get("mixer").cloned().unwrap_or(Value::Null)).map_err(|err| bad(id, err.to_string()))?;
     mixer.sanitize();
-    let instrument: Option<Insert> = v.get("instrument").cloned().and_then(|x| serde_json::from_value(x).ok());
+    let get = |k: &str| v.get(k).cloned();
+    let instrument: Option<Insert> = get("instrument").and_then(|x| serde_json::from_value(x).ok());
+    let color: Option<[u8; 3]> = get("color").and_then(|x| serde_json::from_value(x).ok());
+    let height: Option<soundcraft_model::TrackHeight> = get("height").and_then(|x| serde_json::from_value(x).ok());
+    let automation: Option<Vec<soundcraft_model::AutomationLane>> = get("automation").and_then(|x| serde_json::from_value(x).ok());
+    let shown: Option<Vec<String>> = get("shown_lanes").and_then(|x| serde_json::from_value(x).ok());
     let s = e.session_mut();
-    for t in &tracks {
-        if let Some(tr) = s.track_mut(*t) {
-            // Routing is session-specific: keep the track's own input/output, VCA and arm state.
-            let keep = (tr.mixer.input.clone(), tr.mixer.output.clone(), tr.mixer.vca, tr.mixer.record_arm, tr.mixer.pan.clone());
-            tr.mixer = mixer.clone();
-            tr.mixer.input = keep.0;
-            tr.mixer.output = keep.1;
-            tr.mixer.vca = keep.2;
-            tr.mixer.record_arm = keep.3;
-            if tr.mixer.pan.len() != keep.4.len() {
-                tr.mixer.pan = keep.4;
-            }
-            if tr.kind == TrackKind::Instrument && instrument.is_some() {
-                tr.instrument = instrument.clone();
-            }
+    for t in tracks {
+        let Some(tr) = s.track_mut(*t) else { continue };
+        let keep = (tr.mixer.input.clone(), tr.mixer.output.clone(), tr.mixer.vca, tr.mixer.record_arm, tr.mixer.pan.clone());
+        tr.mixer = mixer.clone();
+        tr.mixer.input = keep.0;
+        tr.mixer.output = keep.1;
+        tr.mixer.vca = keep.2;
+        tr.mixer.record_arm = keep.3;
+        if tr.mixer.pan.len() != keep.4.len() {
+            tr.mixer.pan = keep.4;
+        }
+        if tr.kind == TrackKind::Instrument && instrument.is_some() {
+            tr.instrument = instrument.clone();
+        }
+        if let Some(c) = color {
+            tr.color = c;
+        }
+        if let Some(h) = height {
+            tr.height = h;
+        }
+        if let Some(view) = v.get("view").and_then(Value::as_str)
+            && v.get("kind").and_then(Value::as_str) == Some(tr.kind.id())
+        {
+            tr.view = view.to_string();
+        }
+        if v.get("elastic").is_some() {
+            tr.elastic = v.get("elastic").and_then(Value::as_str).map(str::to_string);
+        }
+        if let Some(c) = v.get("comments").and_then(Value::as_str) {
+            tr.comments = c.to_string();
+        }
+        if let Some(a) = &automation {
+            tr.automation = a.clone();
+        }
+        if let Some(l) = &shown {
+            tr.shown_lanes = l.clone();
+        }
+        if let Some(o) = v.get("lanes_open").and_then(Value::as_bool) {
+            tr.lanes_open = o;
         }
     }
-    Ok(json!({"tracks": tracks}))
+    Ok(())
 }
 
 fn bypass_where(e: &mut Engine, p: &Value, pick: fn(usize, Option<Category>) -> bool) -> Result<Value> {
@@ -635,6 +708,24 @@ mod tests {
         assert_eq!(hats.mixer.inserts[0].as_ref().map(|i| i.plugin.as_str()), Some("compressor"));
         assert_eq!(hats.mixer.volume_db, -5.0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_paste_preset_keeps_name_and_copies_plugins_and_params() {
+        let mut e = crate::demo::demo_engine();
+        let bass = e.session().track_by_name("Bass").unwrap().clone();
+        let r = e.execute("track.copy_preset", &json!({"track": bass.id.0})).unwrap();
+        let preset = r.get("preset").cloned().unwrap();
+        let (hats, kick) = (e.session().track_by_name("Hats").unwrap().id, e.session().track_by_name("Kick").unwrap().id);
+        e.execute("track.paste_preset", &json!({"tracks": [hats.0, kick.0], "preset": preset})).unwrap();
+        for (id, name) in [(hats, "Hats"), (kick, "Kick")] {
+            let t = e.session().track(id).unwrap();
+            assert_eq!(t.name, name);
+            assert_eq!(t.mixer.inserts, bass.mixer.inserts);
+            assert_eq!(t.mixer.volume_db, bass.mixer.volume_db);
+            assert_eq!(t.color, bass.color);
+        }
+        assert!(e.execute("track.paste_preset", &json!({"tracks": [hats.0], "preset": {"x": 1}})).is_err());
     }
 
     #[test]
