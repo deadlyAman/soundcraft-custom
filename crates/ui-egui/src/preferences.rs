@@ -370,6 +370,14 @@ fn page(app: &mut SoundApp, ui: &mut egui::Ui) {
                 app.ui.audio.serial_mixing = !cores;
                 soundcraft_mix::set_serial_strips(!cores);
             }
+            let mut smart = !app.ui.audio.smart_disable_off;
+            if crate::widgets::checkbox(ui, &mut smart, "Smart disable idle plugins")
+                .on_hover_text("On: a plugin with no sound in or out for 4 seconds stops using CPU until sound reaches it again. Turn off if a plugin needs to run on silence.")
+                .changed()
+            {
+                app.ui.audio.smart_disable_off = !smart;
+                soundcraft_mix::set_smart_disable(smart);
+            }
             ui.horizontal(|ui| {
                 ui.label("Recording format");
                 let depth = &mut app.ui.audio.record_depth;

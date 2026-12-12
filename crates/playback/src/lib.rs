@@ -93,7 +93,13 @@ pub struct LivePlugins {
     states: BTreeMap<(TrackId, usize), Box<dyn PluginStateReader>>,
     refused: HashSet<(TrackId, usize)>,
     latency: HashMap<(TrackId, usize), usize>,
+    parked: HashMap<(TrackId, usize), Parked>,
 }
+
+/// The settings of a plugin released because its track or insert went inactive: plugin id, the
+/// live state read as it was released, and the session's stored state at that moment (a stored
+/// state changed since, by an undo or a pasted preset, wins over the parked one).
+type Parked = (String, Vec<u8>, Option<Arc<str>>);
 
 struct Shared {
     position: AtomicI64,
@@ -101,6 +107,8 @@ struct Shared {
     /// Speed × 1000.
     speed: AtomicU32,
     meters: Mutex<MeterSnapshot>,
+    /// A dropout report from the audio thread, logged by the UI thread (see [`Player::idle`]).
+    report: Mutex<Option<String>>,
 }
 
 /// What stopped the audio output.
@@ -247,6 +255,13 @@ struct AudioState {
     /// Callback timing since Play: blocks, blocks that took longer than the buffer lasts (each
     /// one is an audible dropout), the longest block in milliseconds.
     timing: (u32, u32, f32),
+    /// Device frames since the timing window began, and when (s) and how long (ms) the first
+    /// late blocks took, and when (s) plugins were handed over: to tell load spikes from
+    /// steady-state ones in the dropout report.
+    timed_frames: u64,
+    late_at: [(f32, f32); 24],
+    adopted_at: [f32; 8],
+    adopted: usize,
 }
 
 /// The fade-in at Play, in ms: starting mid-waveform is a step from silence, a click. A locate
@@ -260,6 +275,7 @@ fn declick_frames(device_rate: f64) -> usize {
 fn new_engine(sr: f32) -> MixEngine {
     let mut m = MixEngine::new(sr, BLOCK);
     m.set_external_instances(true);
+    m.set_external_param_sync(true);
     m.metronome = true;
     m
 }
@@ -292,6 +308,10 @@ impl AudioState {
             declick: 0,
             declick_len: declick_frames(device_rate),
             timing: (0, 0, 0.0),
+            timed_frames: 0,
+            late_at: [(0.0, 0.0); 24],
+            adopted_at: [0.0; 8],
+            adopted: 0,
         }
     }
 
@@ -322,6 +342,8 @@ impl AudioState {
                         let _ = self.garbage.send(old.drain_plugins());
                     }
                     self.mix.adopt(instances);
+                    self.mix.mark_params_changed();
+                    self.note_adopted();
                     // The main format changed (a document edit, not steady state): resize.
                     let nch = main_channels(&s);
                     if self.pending.len() != nch {
@@ -339,6 +361,8 @@ impl AudioState {
                     self.idle_frames = 0;
                     changed = true;
                     self.mix.adopt(instances);
+                    self.mix.mark_params_changed();
+                    self.note_adopted();
                 }
                 Cmd::OldSessions(tx) => self.old_sessions = Some(tx),
                 Cmd::Play { from, end, looped } => {
@@ -354,10 +378,56 @@ impl AudioState {
                 }
                 Cmd::Stop => {
                     let (blocks, late, worst) = std::mem::take(&mut self.timing);
+                    let late_at = std::mem::take(&mut self.late_at);
+                    let adopted_at = std::mem::take(&mut self.adopted_at);
+                    let adopted = std::mem::take(&mut self.adopted);
+                    let span = std::mem::take(&mut self.timed_frames) as f32 / self.device_rate.max(1.0) as f32;
+                    let mut slow = self.mix.take_plugin_timing();
+                    let phases = self.mix.take_phase_timing();
+                    let strips = self.mix.take_strip_timing();
                     if late > 0 {
-                        log::warn!(
-                            "audio dropouts: {late} of {blocks} blocks took longer than the buffer (longest {worst:.1} ms); a larger buffer or a lighter session avoids them"
+                        let total: f64 = slow.iter().map(|t| t.avg_us).sum();
+                        let mut msg = format!(
+                            "audio dropouts: {late} of {blocks} blocks took longer than the buffer (longest {worst:.1} ms); plugins {total:.0} us/block summed over {}; render phases avg/max us: tracks {:.0}/{:.0} (slowest track strip {:.0}/{:.0}), auxes {:.0}/{:.0}, master {:.0}/{:.0}",
+                            slow.len(),
+                            phases[0].0,
+                            phases[0].1,
+                            phases[3].0,
+                            phases[3].1,
+                            phases[1].0,
+                            phases[1].1,
+                            phases[2].0,
+                            phases[2].1
                         );
+                        msg.push_str(&format!("{}strips avg/max us:", char::from(10)));
+                        for (t, avg, max) in strips.iter().take(16) {
+                            let name = self.session.track(*t).map_or("?", |tr| tr.name.as_str());
+                            msg.push_str(&format!(" {name} {avg:.0}/{max:.0},"));
+                        }
+                        let line = |msg: &mut String, t: &soundcraft_mix::PluginTiming, s: &Session| {
+                            let name = s.track(t.track).map_or("?", |tr| tr.name.as_str());
+                            msg.push_str(&format!("\n  {name} slot {}: {} avg {:.0} us, max {:.0} us", t.slot, t.plugin, t.avg_us, t.max_us));
+                        };
+                        msg.push_str(&format!("\n over {span:.1} s; late blocks (s: ms):"));
+                        for (at, ms) in late_at.iter().take((late as usize).min(late_at.len())) {
+                            msg.push_str(&format!(" {at:.2}: {ms:.1}"));
+                        }
+                        msg.push_str(&format!("\n plugins handed over {adopted} times, first at (s):"));
+                        for at in adopted_at.iter().take(adopted.min(adopted_at.len())) {
+                            msg.push_str(&format!(" {at:.2}"));
+                        }
+                        msg.push_str("\n longest calls:");
+                        for t in slow.iter().take(6) {
+                            line(&mut msg, t, &self.session);
+                        }
+                        slow.sort_by(|a, b| b.avg_us.total_cmp(&a.avg_us));
+                        msg.push_str("\n most time on average:");
+                        for t in slow.iter().take(20) {
+                            line(&mut msg, t, &self.session);
+                        }
+                        if let Ok(mut r) = self.shared.report.try_lock() {
+                            *r = Some(msg);
+                        }
                     }
                     self.playing = false;
                     self.end = None;
@@ -564,9 +634,23 @@ impl AudioState {
         }
         let took = started.elapsed().as_secs_f32() * 1000.0;
         let budget = callback_frames as f32 / self.device_rate.max(1.0) as f32 * 1000.0;
+        if took > budget
+            && let Some(slot) = self.late_at.get_mut(self.timing.1 as usize)
+        {
+            *slot = (self.timed_frames as f32 / self.device_rate.max(1.0) as f32, took);
+        }
         self.timing.0 += 1;
         self.timing.1 += u32::from(took > budget);
         self.timing.2 = self.timing.2.max(took);
+        self.timed_frames = self.timed_frames.saturating_add(callback_frames as u64);
+    }
+
+    /// Notes when plugins were handed over, for the dropout report.
+    fn note_adopted(&mut self) {
+        if let Some(t) = self.adopted_at.get_mut(self.adopted) {
+            *t = self.timed_frames as f32 / self.device_rate.max(1.0) as f32;
+        }
+        self.adopted = self.adopted.saturating_add(1);
     }
 }
 
@@ -709,6 +793,8 @@ struct Side {
     refused: HashSet<(TrackId, usize)>,
     /// Latency each live instance reported when it was created, in samples.
     latency: HashMap<(TrackId, usize), usize>,
+    /// Settings of plugins released while their track or insert is inactive (see [`Parked`]).
+    parked: HashMap<(TrackId, usize), Parked>,
     garbage: Receiver<Vec<Box<dyn Plugin>>>,
     old_sessions: Option<Receiver<Arc<Session>>>,
     /// The session whose plugins are still being created in batches, if not all exist yet.
@@ -754,6 +840,7 @@ impl Side {
             states: BTreeMap::new(),
             refused: HashSet::new(),
             latency: HashMap::new(),
+            parked: HashMap::new(),
             garbage,
             old_sessions: None,
             pending: None,
@@ -781,6 +868,7 @@ impl Side {
         let started = std::time::Instant::now();
         self.pending = None;
         self.loading = (0, 0, String::new());
+        self.parked.clear();
         let live = self.shadow.values().filter(|(_, _, made)| *made).count();
         let keys: Vec<(TrackId, usize)> = self.shadow.keys().copied().collect();
         for k in keys {
@@ -925,6 +1013,7 @@ impl Player {
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
+            report: Mutex::new(None),
         });
         let (tx, rx) = channel();
         let (gtx, grx) = channel();
@@ -979,6 +1068,7 @@ impl Player {
             states: std::mem::take(&mut side.states),
             refused: std::mem::take(&mut side.refused),
             latency: std::mem::take(&mut side.latency),
+            parked: std::mem::take(&mut side.parked),
         };
         // A slot whose instance didn't come back is created anew by the next player; its handles
         // go with the old one.
@@ -1039,6 +1129,7 @@ impl Player {
 
     fn open(session: Arc<Session>, cfg: &AudioConfig, note: &mut Option<String>) -> Player {
         soundcraft_mix::set_serial_strips(cfg.serial_mixing);
+        soundcraft_mix::set_smart_disable(!cfg.smart_disable_off);
         #[cfg(not(all(windows, feature = "asio")))]
         let _ = note;
         let shared = Arc::new(Shared {
@@ -1046,6 +1137,7 @@ impl Player {
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
+            report: Mutex::new(None),
         });
         let want = session.sample_rate.hz();
         let want_ch = u16::try_from(main_channels(&session)).unwrap_or(2);
@@ -1450,6 +1542,11 @@ impl Player {
     /// the parameter edits made in open editors since the last call.
     pub fn idle(&self) -> Vec<EditorEdit> {
         self.core.drop_retired();
+        if let Ok(mut r) = self.shared.report.try_lock()
+            && let Some(msg) = r.take()
+        {
+            log::warn!("{msg}");
+        }
         let mut side = self.side();
         side.collect_garbage();
         let mut out = Vec::new();
@@ -1545,6 +1642,7 @@ impl Player {
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
+            report: Mutex::new(None),
         });
         let side_rate = session.sample_rate.as_f64() as f32;
         let (tx, rx) = channel();
@@ -1631,6 +1729,12 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
+        // A dropout report of the last playback, not yet logged by `idle` (quitting).
+        if let Ok(mut r) = self.shared.report.lock()
+            && let Some(msg) = r.take()
+        {
+            log::warn!("{msg}");
+        }
         let _ = self.core.link.ctl.send(HubCmd::Remove(self.slot));
         self.core.drop_retired();
     }
@@ -1652,11 +1756,21 @@ impl Side {
         self.states = p.states;
         self.refused = p.refused;
         self.latency = p.latency;
+        self.parked = p.parked;
         p.instances
     }
 
+    /// Live states of every instance, plus the parked states of released (inactive) ones, so a
+    /// save keeps settings changed before a track was made inactive.
     fn capture_states(&mut self) -> PluginStates {
-        self.states.iter_mut().filter(|(k, _)| !self.refused.contains(*k)).filter_map(|(&(t, slot), r)| Some((t, slot, r.save_state()?))).collect()
+        let mut out: PluginStates = self
+            .states
+            .iter_mut()
+            .filter(|(k, _)| !self.refused.contains(*k))
+            .filter_map(|(&(t, slot), r)| Some((t, slot, r.save_state()?)))
+            .collect();
+        out.extend(self.parked.iter().map(|(&(t, slot), (_, data, _))| (t, slot, data.clone())));
+        out
     }
 
     fn open_editor(&mut self, key: (TrackId, usize)) -> Result<(), String> {
@@ -1708,8 +1822,18 @@ impl Side {
         }
         let stale: Vec<(TrackId, usize)> = self.shadow.keys().filter(|k| !specs.iter().any(|x| (x.track, x.slot) == **k)).copied().collect();
         for k in stale {
+            // Still in the session (inactive, not removed): keep its live settings for when it
+            // comes back, since the instance and its memory go now.
+            if let Some(ins) = slot_insert(s, k)
+                && self.shadow.get(&k).is_some_and(|(id, _, made)| *made && *id == ins.plugin)
+                && !self.refused.contains(&k)
+                && let Some(data) = self.states.get_mut(&k).and_then(|r| r.save_state())
+            {
+                self.parked.insert(k, (ins.plugin.clone(), data, ins.state.clone()));
+            }
             self.forget(k);
         }
+        self.parked.retain(|k, (id, _, _)| slot_insert(s, *k).is_some_and(|ins| ins.plugin == *id));
         let total = specs.len();
         let mut out = Vec::new();
         let mut more = false;
@@ -1725,7 +1849,11 @@ impl Side {
             }
             self.forget(key);
             let began = std::time::Instant::now();
-            let state = soundcraft_mix::slot_state(s, spec.track, spec.slot);
+            let stored = slot_insert(s, key).and_then(|ins| ins.state.clone());
+            let state = match self.parked.remove(&key) {
+                Some((id, data, then)) if id == spec.id && then == stored => Some(data),
+                _ => soundcraft_mix::slot_state(s, spec.track, spec.slot),
+            };
             let made = create(&spec.id, state.as_deref(), sr, BLOCK, spec.ch);
             let track = s.tracks.iter().find(|t| t.id == spec.track).map_or("?", |t| t.name.as_str());
             let name = made.as_ref().map_or_else(|| spec.id.clone(), |m| m.plugin.info().name.to_string());
@@ -1759,6 +1887,12 @@ impl Side {
         self.loading = (done, total, last);
         (out, more)
     }
+}
+
+/// The insert (or instrument) in a slot of a session.
+fn slot_insert(s: &Session, (track, slot): (TrackId, usize)) -> Option<&soundcraft_model::Insert> {
+    let t = s.track(track)?;
+    if slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() }
 }
 
 /// ITU stereo fold-down gains for each main channel of a session.
@@ -2013,6 +2147,7 @@ mod tests {
             playing: AtomicBool::new(true),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
+            report: Mutex::new(None),
         };
         let fault = Fault::default();
         let mut out = [0.5f32; 8];
@@ -2077,6 +2212,7 @@ mod tests {
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
+            report: Mutex::new(None),
         });
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -2095,6 +2231,7 @@ mod tests {
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
+            report: Mutex::new(None),
         });
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -2119,6 +2256,7 @@ mod tests {
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
+            report: Mutex::new(None),
         });
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
@@ -2224,6 +2362,7 @@ mod tests {
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
+            report: Mutex::new(None),
         });
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, shared, s, 48_000.0, channel().0);
@@ -2309,6 +2448,7 @@ mod tests {
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
+            report: Mutex::new(None),
         });
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::clone(&s), 48_000.0, channel().0);
@@ -2342,6 +2482,7 @@ mod tests {
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
+            report: Mutex::new(None),
         });
         let (tx, rx) = channel();
         let (gtx, grx) = channel();
@@ -2438,6 +2579,7 @@ mod tests {
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
+            report: Mutex::new(None),
         });
         let (tx, rx) = channel();
         let (gtx, grx) = channel();
@@ -2482,6 +2624,7 @@ mod tests {
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
+            report: Mutex::new(None),
         });
         let (tx, rx) = channel();
         let (gtx, grx) = channel();
@@ -2664,6 +2807,7 @@ mod tests {
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
+            report: Mutex::new(None),
         });
         let (tx, rx) = channel();
         let (gtx, grx) = channel();
@@ -2693,6 +2837,7 @@ mod tests {
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
+            report: Mutex::new(None),
         });
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -2728,6 +2873,7 @@ mod tests {
                 playing: AtomicBool::new(false),
                 speed: AtomicU32::new(1000),
                 meters: Mutex::new(MeterSnapshot::default()),
+                report: Mutex::new(None),
             });
             let (tx, rx) = channel();
             let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -2758,6 +2904,7 @@ mod tests {
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
+            report: Mutex::new(None),
         });
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);

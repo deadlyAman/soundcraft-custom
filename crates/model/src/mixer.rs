@@ -420,13 +420,101 @@ pub enum Route {
     Hardware(String),
 }
 
+/// An insert's stored parameter values, shared copy-on-write. Some third-party plugins store
+/// thousands of parameters; a session copy (every undo step, every playback snapshot) then
+/// shares the map instead of copying each entry. Reads go through `Deref`; a write copies the
+/// map first only while another session copy still shares it, and gives it a new
+/// [`ParamMap::generation`].
+#[derive(Debug, Clone)]
+pub struct ParamMap(std::sync::Arc<ParamInner>);
+
+#[derive(Debug, Clone)]
+struct ParamInner {
+    generation: u64,
+    map: BTreeMap<String, f32>,
+}
+
+static PARAM_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_generation() -> u64 {
+    PARAM_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+impl ParamMap {
+    /// Unique to these contents: every write (any `&mut` access) takes a new one, so two maps
+    /// with the same generation hold the same values. The mixer skips re-sending a plugin's
+    /// parameters while it stays the same.
+    pub fn generation(&self) -> u64 {
+        self.0.generation
+    }
+}
+
+impl Default for ParamMap {
+    fn default() -> Self {
+        BTreeMap::new().into()
+    }
+}
+
+impl PartialEq for ParamMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.map == other.0.map
+    }
+}
+
+impl std::ops::Deref for ParamMap {
+    type Target = BTreeMap<String, f32>;
+    fn deref(&self) -> &Self::Target {
+        &self.0.map
+    }
+}
+
+impl std::ops::DerefMut for ParamMap {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        let inner = std::sync::Arc::make_mut(&mut self.0);
+        inner.generation = next_generation();
+        &mut inner.map
+    }
+}
+
+impl From<BTreeMap<String, f32>> for ParamMap {
+    fn from(map: BTreeMap<String, f32>) -> Self {
+        ParamMap(std::sync::Arc::new(ParamInner { generation: next_generation(), map }))
+    }
+}
+
+impl FromIterator<(String, f32)> for ParamMap {
+    fn from_iter<I: IntoIterator<Item = (String, f32)>>(iter: I) -> Self {
+        iter.into_iter().collect::<BTreeMap<_, _>>().into()
+    }
+}
+
+impl<'a> IntoIterator for &'a ParamMap {
+    type Item = (&'a String, &'a f32);
+    type IntoIter = std::collections::btree_map::Iter<'a, String, f32>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.map.iter()
+    }
+}
+
+impl serde::Serialize for ParamMap {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.0.map.serialize(s)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ParamMap {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        finite_params(d)
+    }
+}
+
 /// A plugin instance on an insert slot.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Insert {
     /// Registry id from `soundcraft-dsp` (e.g. `eq7`, `comp`).
     pub plugin: String,
     #[serde(default, deserialize_with = "finite_params")]
-    pub params: BTreeMap<String, f32>,
+    pub params: ParamMap,
     #[serde(default)]
     pub bypass: bool,
     /// Print on record: a record-time copy of this plugin is baked into the take's file.
@@ -443,8 +531,9 @@ pub struct Insert {
     pub preset: String,
     /// Opaque plugin state (third-party plugins: CLAP state / VST3 component + controller
     /// state), standard base64. Restored into a new instance before it first processes.
+    /// Shared: session copies (undo, playback snapshots) point at one copy of the blob.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state: Option<String>,
+    pub state: Option<std::sync::Arc<str>>,
     /// The session audio source a sample-playing instrument (the built-in Sampler) plays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample: Option<SourceId>,
@@ -479,7 +568,7 @@ impl Insert {
     pub fn new(plugin: impl Into<String>) -> Self {
         Insert {
             plugin: plugin.into(),
-            params: BTreeMap::new(),
+            params: ParamMap::default(),
             bypass: false,
             print: false,
             delta: false,
@@ -499,7 +588,7 @@ impl Insert {
 
     /// Stores a plugin state blob (base64-encoded); an empty blob clears it.
     pub fn set_state_bytes(&mut self, data: &[u8]) {
-        self.state = (!data.is_empty()).then(|| crate::b64::encode(data));
+        self.state = (!data.is_empty()).then(|| crate::b64::encode(data).into());
     }
 }
 
@@ -622,7 +711,7 @@ pub(crate) fn finite_or(v: f32, d: f32) -> f32 {
 
 /// Parameters saved as `null` (how JSON writes NaN and infinity) or beyond `f32` are dropped, so
 /// they keep their defaults instead of failing the whole session.
-fn finite_params<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, f32>, D::Error> {
+fn finite_params<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ParamMap, D::Error> {
     let params: BTreeMap<String, Option<f64>> = serde::Deserialize::deserialize(d)?;
     Ok(params.into_iter().filter_map(|(k, v)| Some((k, v.map(|v| v as f32).filter(|v| v.is_finite())?))).collect())
 }
@@ -693,9 +782,9 @@ mod tests {
         let mut i = Insert::new("eq_7band");
         i.params.extend([("gain".to_string(), f32::NAN), ("q".to_string(), 0.7)]);
         let back: Insert = serde_json::from_str(&serde_json::to_string(&i).unwrap()).unwrap();
-        assert_eq!(back.params, BTreeMap::from([("q".to_string(), 0.7)]));
+        assert_eq!(back.params, BTreeMap::from([("q".to_string(), 0.7)]).into());
         let big: Insert = serde_json::from_str(r#"{"plugin":"x","params":{"gain":1e39,"q":0.5}}"#).unwrap();
-        assert_eq!(big.params, BTreeMap::from([("q".to_string(), 0.5)]));
+        assert_eq!(big.params, BTreeMap::from([("q".to_string(), 0.5)]).into());
     }
 
     #[test]

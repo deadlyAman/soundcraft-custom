@@ -118,20 +118,23 @@ pub fn instance_specs(s: &Session) -> Vec<InstanceSpec> {
 }
 
 /// [`instance_specs`] without their states (`state` is `None`): cheap, for finding which slots
-/// still need an instance; [`slot_state`] decodes a state when its instance is made.
+/// still need an instance; [`slot_state`] decodes a state when its instance is made. Inactive
+/// tracks and inserts need none: they don't render, and their plugins' memory is freed.
 pub fn instance_slots(s: &Session) -> Vec<InstanceSpec> {
     let main_ch = main_channels(s);
     let mut out = Vec::new();
-    for t in &s.tracks {
+    for t in s.tracks.iter().filter(|t| !t.inactive) {
         let ch = strip_channels(t, main_ch);
         for (i, ins) in t.mixer.inserts.iter().enumerate() {
             if let Some(ins) = ins
+                && ins.active
                 && is_third_party(&ins.plugin)
             {
                 out.push(InstanceSpec { track: t.id, slot: i, id: ins.plugin.clone(), ch: t.insert_channels(i, ch), state: None });
             }
         }
         if let Some(ins) = &t.instrument
+            && ins.active
             && is_third_party(&ins.plugin)
         {
             out.push(InstanceSpec { track: t.id, slot: INSTRUMENT_SLOT, id: ins.plugin.clone(), ch: ch.max(2), state: None });
@@ -249,6 +252,17 @@ struct PluginSlot {
     dry_delay: DelayLine,
     /// Delta was on last block (the delay line holds history to clear when it turns off).
     delta_on: bool,
+    /// Time spent in `process` since last taken: total and longest call (ns), calls.
+    time: (u64, u64, u32),
+    /// The engine's parameter epoch this slot's stored values were last pushed at (see
+    /// [`MixEngine::mark_params_changed`]).
+    epoch: u64,
+    /// [`soundcraft_model::ParamMap::generation`] of the stored values last pushed (0: none).
+    applied_generation: u64,
+    /// Smart disable: frames its input and output have both been silent, and whether it is
+    /// skipped until sound reaches its input again (see [`run_insert_smart`]).
+    quiet: usize,
+    asleep: bool,
 }
 
 struct Strip {
@@ -278,6 +292,10 @@ struct Strip {
     out_extra: DelayLine,
     outbuf: Vec<Vec<f32>>,
     failures: PluginFailures,
+    /// Render time of this strip since last taken: total and longest (ns), blocks; and the last
+    /// block's (ns), for the critical path.
+    time: (u64, u64, u32),
+    last_ns: u64,
 }
 
 /// Most latency delay compensation handles: 2^20 samples, about 22 s at 48 kHz. A strip reports
@@ -297,6 +315,11 @@ impl PluginSlot {
             dry: vec![vec![0.0; max_block]; ch],
             dry_delay: DelayLine::default(),
             delta_on: false,
+            time: (0, 0, 0),
+            epoch: 0,
+            applied_generation: 0,
+            quiet: 0,
+            asleep: false,
         }
     }
 }
@@ -353,6 +376,12 @@ struct ClipFx {
 }
 
 impl Strip {
+    fn note_time(&mut self, started: std::time::Instant) {
+        let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.last_ns = ns;
+        self.time = (self.time.0.saturating_add(ns), self.time.1.max(ns), self.time.2.saturating_add(1));
+    }
+
     fn new() -> Self {
         Strip {
             buf: Vec::new(),
@@ -373,12 +402,33 @@ impl Strip {
             out_extra: DelayLine::default(),
             outbuf: Vec::new(),
             failures: PluginFailures::default(),
+            time: (0, 0, 0),
+            last_ns: 0,
         }
     }
 }
 
 /// Renders sessions. Keep one per playback stream; plugin state persists across blocks.
+/// One plugin's process time over a stretch of blocks (see [`MixEngine::take_plugin_timing`]).
+#[derive(Debug, Clone)]
+pub struct PluginTiming {
+    pub track: TrackId,
+    pub slot: usize,
+    pub plugin: String,
+    pub avg_us: f64,
+    pub max_us: f64,
+}
+
 pub struct MixEngine {
+    /// Render time since last taken, per phase (tracks, auxes, master): total and longest (ns),
+    /// and blocks.
+    phase_time: [(u64, u64); 4],
+    phase_blocks: u32,
+    /// Bumped when stored insert parameters may have changed: each slot pushes its stored values
+    /// once per epoch, and in between only its automated ones. Without external sync every
+    /// render is a new epoch.
+    param_epoch: u64,
+    param_sync_external: bool,
     sample_rate: f32,
     max_block: usize,
     strips: HashMap<TrackId, Strip>,
@@ -486,6 +536,10 @@ impl MixEngine {
         MixEngine {
             sample_rate: if sample_rate.is_finite() && sample_rate > 0.0 { sample_rate } else { 48_000.0 },
             max_block,
+            phase_time: [(0, 0); 4],
+            phase_blocks: 0,
+            param_epoch: 1,
+            param_sync_external: false,
             strips: HashMap::new(),
             busses: HashMap::new(),
             sc_snap: HashMap::new(),
@@ -520,6 +574,25 @@ impl MixEngine {
         self.external = on;
     }
 
+    /// The owner calls [`Self::mark_params_changed`] whenever it hands over a session whose
+    /// stored insert parameters may differ; between those calls a block skips re-checking them
+    /// (thousands per plugin for some third-party plugins) and only follows automation.
+    pub fn set_external_param_sync(&mut self, on: bool) {
+        self.param_sync_external = on;
+    }
+
+    /// Stored insert parameters may have changed: every slot pushes them again on its next block.
+    pub fn mark_params_changed(&mut self) {
+        self.param_epoch = self.param_epoch.wrapping_add(1);
+    }
+
+    fn next_param_epoch(&mut self) -> u64 {
+        if !self.param_sync_external {
+            self.mark_params_changed();
+        }
+        self.param_epoch
+    }
+
     /// Offline render (a bounce): plugins created from now on are told they render offline.
     pub fn set_offline(&mut self, on: bool) {
         self.offline = on;
@@ -546,6 +619,59 @@ impl MixEngine {
     /// Every instance this engine holds (strips, instruments, clip effects excluded) plus the
     /// retired and waiting ones, leaving the engine empty: hand them to another thread to drop
     /// before replacing the engine.
+    fn note_phase(&mut self, i: usize, started: std::time::Instant) {
+        let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if let Some(p) = self.phase_time.get_mut(i) {
+            *p = (p.0.saturating_add(ns), p.1.max(ns));
+        }
+    }
+
+    /// Render time of each strip since the last call, then reset: (track, average µs, longest
+    /// µs), slowest on average first.
+    pub fn take_strip_timing(&mut self) -> Vec<(TrackId, f64, f64)> {
+        let mut out: Vec<(TrackId, f64, f64)> = self
+            .strips
+            .iter_mut()
+            .filter_map(|(&t, st)| {
+                let (sum, max, n) = std::mem::take(&mut st.time);
+                (n > 0).then(|| (t, sum as f64 / f64::from(n) / 1000.0, max as f64 / 1000.0))
+            })
+            .collect();
+        out.sort_by(|a, b| b.1.total_cmp(&a.1));
+        out
+    }
+
+    /// Render time per phase (tracks, auxes, master, and the slowest track strip of each block)
+    /// since the last call, then reset: (average µs, longest µs).
+    pub fn take_phase_timing(&mut self) -> [(f64, f64); 4] {
+        let n = f64::from(std::mem::take(&mut self.phase_blocks).max(1));
+        std::mem::take(&mut self.phase_time).map(|(sum, max)| (sum as f64 / n / 1000.0, max as f64 / 1000.0))
+    }
+
+    /// Per-plugin process time since the last call, then reset: (track, slot, plugin id,
+    /// average µs, longest µs), slowest first. Allocates: call it off the audio thread's hot path.
+    pub fn take_plugin_timing(&mut self) -> Vec<PluginTiming> {
+        let mut out = Vec::new();
+        for (&track, st) in &mut self.strips {
+            let slots = st.plugins.iter_mut().enumerate().chain(std::iter::once((INSTRUMENT_SLOT, &mut st.instrument)));
+            for (slot, ps) in slots {
+                let Some(ps) = ps else { continue };
+                let (sum, max, n) = std::mem::take(&mut ps.time);
+                if n > 0 {
+                    out.push(PluginTiming {
+                        track,
+                        slot,
+                        plugin: ps.plugin.info().name.to_string(),
+                        avg_us: sum as f64 / f64::from(n) / 1000.0,
+                        max_us: max as f64 / 1000.0,
+                    });
+                }
+            }
+        }
+        out.sort_by(|a, b| b.max_us.total_cmp(&a.max_us));
+        out
+    }
+
     pub fn drain_plugins(&mut self) -> Vec<Box<dyn Plugin>> {
         let mut out = std::mem::take(&mut self.retired);
         for st in self.strips.values_mut() {
@@ -634,6 +760,10 @@ impl MixEngine {
             for p in s.plugins.iter_mut().flatten() {
                 p.plugin.reset();
                 p.failed = false;
+                // Play, Stop and Locate wake every plugin: one that makes sound from the
+                // transport alone gets its chance to before it can sleep again.
+                p.quiet = 0;
+                p.asleep = false;
             }
             if let Some(i) = &mut s.instrument {
                 i.plugin.all_notes_off();
@@ -774,6 +904,7 @@ impl MixEngine {
     /// plugins, so a value set in the session (an undo) reaches the plugin and its editor.
     pub fn flush_params(&mut self, s: &Session, pos: Samples) {
         self.ensure_synced(s);
+        let epoch = self.next_param_epoch();
         for t in s.tracks.iter().filter(|t| !t.inactive) {
             let Some(strip) = self.strips.get_mut(&t.id) else { continue };
             for (i, ins) in t.mixer.inserts.iter().enumerate() {
@@ -781,7 +912,7 @@ impl MixEngine {
                     && ins.active
                     && !slot.failed
                 {
-                    apply_params(s, slot, ins, t, i, pos);
+                    apply_params(s, slot, ins, t, i, pos, epoch);
                     slot.plugin.flush_params();
                 }
             }
@@ -803,6 +934,7 @@ impl MixEngine {
         }
         self.last_end = pos.saturating_add(frames as i64);
         self.ensure_synced(s);
+        let epoch = self.next_param_epoch();
         self.snapshot_sidechains(frames);
         self.sc_frames = frames;
         for b in self.busses.values_mut() {
@@ -833,14 +965,23 @@ impl MixEngine {
         }
         let busses = std::mem::take(&mut self.busses);
         let snaps = std::mem::take(&mut self.sc_snap);
-        let live_in = LiveInput { input: &self.input, monitor_only: self.monitor_only, recording: self.recording };
+        let live_in = LiveInput { input: &self.input, monitor_only: self.monitor_only, recording: self.recording, epoch };
+        let phase = std::time::Instant::now();
         run_strips(&mut work, |(i, st)| {
             if let Some(t) = s.tracks.get(*i) {
+                let started = std::time::Instant::now();
                 process_strip(s, t, st, &busses, &snaps, &live_in, pos, frames, any_solo);
+                st.note_time(started);
             }
         });
+        // The slowest strip of this block: the least the parallel phase could take.
+        let crit = work.iter().map(|(_, st)| st.last_ns).max().unwrap_or(0);
+        if let Some(p) = self.phase_time.get_mut(3) {
+            *p = (p.0.saturating_add(crit), p.1.max(crit));
+        }
         self.busses = busses;
         self.sc_snap = snaps;
+        self.note_phase(0, phase);
         // Delay compensation: align every strip to the slowest. Direct-to-main outputs also wait
         // for the slowest aux return. Aux latency has to be read before those outputs are routed,
         // or the first block (and a one-block bounce probe) still sees zero.
@@ -848,7 +989,7 @@ impl MixEngine {
         if pdc {
             for t in s.tracks.iter().filter(|t| is_aux(t) && !t.inactive) {
                 if let Some(st) = self.strips.get_mut(&t.id) {
-                    note_insert_latency(s, t, st, pos);
+                    note_insert_latency(s, t, st, pos, epoch);
                 }
             }
         }
@@ -858,7 +999,7 @@ impl MixEngine {
         if pdc {
             for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Master && !t.inactive) {
                 if let Some(st) = self.strips.get_mut(&t.id) {
-                    note_insert_latency(s, t, st, pos);
+                    note_insert_latency(s, t, st, pos, epoch);
                     lmax_m = lmax_m.saturating_add(st.latency);
                 }
             }
@@ -910,13 +1051,16 @@ impl MixEngine {
         self.work = work;
         let is_aux = |t: &Track| matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
         // Phase 2: auxes in dependency order (they read busses).
+        let phase = std::time::Instant::now();
         for t in order.iter().filter_map(|&i| s.tracks.get(i)).filter(|t| live(t)).filter(|t| is_aux(t)) {
             let Some(mut st) = self.strips.remove(&t.id) else { continue };
             if st.scratch.len() < self.max_block {
                 st.scratch.resize(self.max_block, 0.0);
             }
-            let live_in = LiveInput { input: &self.input, monitor_only: self.monitor_only, recording: self.recording };
+            let live_in = LiveInput { input: &self.input, monitor_only: self.monitor_only, recording: self.recording, epoch };
+            let started = std::time::Instant::now();
             process_strip(s, t, &mut st, &self.busses, &self.sc_snap, &live_in, pos, frames, any_solo);
+            st.note_time(started);
             let ch = st.buf.len();
             st.align.set(if pdc { lmax_a.saturating_sub(st.latency) } else { 0 }, ch);
             st.align.process(&mut st.buf, frames);
@@ -925,6 +1069,8 @@ impl MixEngine {
             self.strips.insert(t.id, st);
         }
         self.order = order;
+        self.note_phase(1, phase);
+        let phase = std::time::Instant::now();
         // Master faders process the main mix.
         let transport = transport_at(s, pos, !self.monitor_only, self.recording);
         for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Master && !t.inactive) {
@@ -940,10 +1086,10 @@ impl MixEngine {
                         && !ins.bypass
                         && !slot.failed
                     {
-                        apply_params(s, slot, ins, t, i, pos);
+                        apply_params(s, slot, ins, t, i, pos, epoch);
                         slot.plugin.set_transport(&transport);
                         feed_sidechain(slot, ins, &self.sc_snap);
-                        if !run_insert(slot, ins.delta, &mut strip.buf, frames) {
+                        if !run_insert_smart(slot, ins, &mut strip.buf, frames, self.sample_rate) {
                             strip.failures.record(i);
                         }
                     }
@@ -967,6 +1113,8 @@ impl MixEngine {
                 m.plugin_failures = strip.failures;
             }
         }
+        self.note_phase(2, phase);
+        self.phase_blocks = self.phase_blocks.saturating_add(1);
         // Metronome: summed after the master fader, so it reaches the speakers without passing
         // through any track, send or insert. Only the playback engine sets `metronome`.
         // Not while monitoring only (transport stopped): the position does not advance there, so the
@@ -1086,6 +1234,8 @@ struct LiveInput<'a> {
     input: &'a [Vec<f32>],
     monitor_only: bool,
     recording: bool,
+    /// The engine's parameter epoch for this block.
+    epoch: u64,
 }
 
 fn process_strip(
@@ -1181,7 +1331,7 @@ fn process_strip(
                 // instance and the rendered audio matches the plugin's defaults — e.g. a saved
                 // `level = -12 dB` sounds the same as `level = -6 dB`.
                 if let Some(ins) = &t.instrument {
-                    apply_params(s, inst, ins, t, INSTRUMENT_SLOT, pos);
+                    apply_params(s, inst, ins, t, INSTRUMENT_SLOT, pos, live.epoch);
                 }
                 inst.plugin.set_transport(&transport);
                 if std::mem::take(&mut strip.chase) {
@@ -1232,11 +1382,11 @@ fn process_strip(
         if !ins.active || ins.bypass || slot.failed {
             continue;
         }
-        apply_params(s, slot, ins, t, i, pos);
+        apply_params(s, slot, ins, t, i, pos, live.epoch);
         slot.plugin.set_transport(&transport);
         feed_sidechain(slot, ins, sidechains);
         let Some(buf) = strip.buf.get_mut(..width) else { continue };
-        if !run_insert(slot, ins.delta, buf, frames) {
+        if !run_insert_smart(slot, ins, buf, frames, s.sample_rate.as_f64() as f32) {
             strip.failures.record(i);
             continue;
         }
@@ -1307,6 +1457,40 @@ fn feed_sidechain(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, snaps: 
     slot.plugin.set_sidechain(src.map(Vec::as_slice));
 }
 
+/// [`run_insert`] with smart disable: an insert whose input and output have both been silent for
+/// [`SLEEP_AFTER_SECS`] (plus its latency) is skipped, its output silence, until its input has
+/// sound again; that block it runs as usual, so nothing is cut. Inserts keyed by a routed
+/// sidechain or in delta monitoring never sleep, and one that makes sound of its own (noise,
+/// hiss, a generator) never goes quiet, so never sleeps either.
+fn run_insert_smart(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, buf: &mut [Vec<f32>], frames: usize, sample_rate: f32) -> bool {
+    let keyed = ins.sidechain.is_some() && slot.plugin.sidechain_channels() > 0;
+    if ins.delta || keyed || !SMART_DISABLE.load(std::sync::atomic::Ordering::Relaxed) {
+        slot.asleep = false;
+        slot.quiet = 0;
+        return run_insert(slot, ins.delta, buf, frames);
+    }
+    let input_quiet = is_quiet(buf, frames);
+    if slot.asleep {
+        if input_quiet {
+            for c in buf.iter_mut() {
+                c.iter_mut().take(frames).for_each(|x| *x = 0.0);
+            }
+            return true;
+        }
+        slot.asleep = false;
+        slot.quiet = 0;
+    }
+    if !run_insert(slot, false, buf, frames) {
+        return false;
+    }
+    slot.quiet = if input_quiet && is_quiet(buf, frames) { slot.quiet.saturating_add(frames) } else { 0 };
+    let after = (sample_rate.max(0.0) * SLEEP_AFTER_SECS) as usize;
+    if slot.quiet >= after.saturating_add(slot.plugin.latency()) {
+        slot.asleep = true;
+    }
+    true
+}
+
 fn run_insert(slot: &mut PluginSlot, delta: bool, buf: &mut [Vec<f32>], frames: usize) -> bool {
     if delta {
         if slot.dry.len() < buf.len() {
@@ -1325,7 +1509,10 @@ fn run_insert(slot: &mut PluginSlot, delta: bool, buf: &mut [Vec<f32>], frames: 
         slot.dry_delay.clear();
     }
     slot.delta_on = delta;
+    let started = std::time::Instant::now();
     slot.plugin.process(buf, frames);
+    let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    slot.time = (slot.time.0.saturating_add(ns), slot.time.1.max(ns), slot.time.2.saturating_add(1));
     if contain_failure(slot, buf, frames) {
         return false;
     }
@@ -1530,6 +1717,27 @@ fn as_audio_thread(audio: bool, f: impl FnOnce()) {
     }
     let _restore = Restore(AUDIO_THREAD.replace(audio));
     f();
+}
+
+/// Smart disable: an insert whose input and output stayed silent this long sleeps (is skipped)
+/// until sound reaches its input again; see [`run_insert_smart`].
+static SMART_DISABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Turns smart disable on (the default) or off. Takes effect on the next block.
+pub fn set_smart_disable(on: bool) {
+    SMART_DISABLE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Seconds of silence in and out before an insert sleeps: long enough for reverb and delay tails
+/// and pre-delays, which come out after their input went quiet.
+const SLEEP_AFTER_SECS: f32 = 4.0;
+
+/// Peak below which a block counts as silent for smart disable (-120 dBFS).
+const QUIET_PEAK: f32 = 1e-6;
+
+fn is_quiet(buf: &[Vec<f32>], frames: usize) -> bool {
+    // NaN fails the comparison: not quiet.
+    buf.iter().all(|c| c.iter().take(frames).all(|x| x.abs() < QUIET_PEAK))
 }
 
 /// Whether strips are rendered on one thread even when there are enough of them to share out
@@ -1962,20 +2170,36 @@ fn sync_sample(strip: &mut Strip, want: Option<&soundcraft_model::Insert>, s: &S
 }
 
 /// Record insert latency without processing audio, so this block can compensate for it.
-fn note_insert_latency(s: &Session, t: &Track, strip: &mut Strip, pos: Samples) {
+fn note_insert_latency(s: &Session, t: &Track, strip: &mut Strip, pos: Samples, epoch: u64) {
     let mut latency = 0usize;
     for (i, ins) in t.mixer.inserts.iter().enumerate() {
         let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
         if !ins.active || ins.bypass || slot.failed {
             continue;
         }
-        apply_params(s, slot, ins, t, i, pos);
+        apply_params(s, slot, ins, t, i, pos, epoch);
         latency = latency.saturating_add(slot.plugin.latency());
     }
     strip.latency = latency.min(MAX_LATENCY);
 }
 
-fn apply_params(s: &Session, slot: &mut PluginSlot, ins: &soundcraft_model::Insert, t: &Track, i: usize, pos: Samples) {
+fn apply_params(s: &Session, slot: &mut PluginSlot, ins: &soundcraft_model::Insert, t: &Track, i: usize, pos: Samples, epoch: u64) {
+    // Same stored values as already pushed this epoch: only automated parameters can move. Some
+    // third-party plugins store thousands of parameters; walking them all every block is
+    // most of a small buffer's time.
+    if slot.epoch == epoch && slot.applied.len() == ins.params.len() {
+        apply_automated(s, slot, ins, t, i, pos);
+        return;
+    }
+    slot.epoch = epoch;
+    // A new session whose stored values for this slot are the very ones last pushed (same
+    // generation) has nothing new for it, unless lanes (whose read mode may have changed) drive it.
+    let lanes = u8::try_from(i).is_ok_and(|n| t.automation.iter().any(|l| matches!(&l.param, AutoParam::Plugin { slot, .. } if *slot == n)));
+    let generation = ins.params.generation();
+    if !lanes && generation == slot.applied_generation && slot.applied.len() == ins.params.len() {
+        return;
+    }
+    slot.applied_generation = generation;
     // Automation lanes address insert slots; the instrument (`INSTRUMENT_SLOT`) has none, so it
     // must not pick up slot A's lanes.
     let Ok(slot_u8) = u8::try_from(i) else {
@@ -1992,6 +2216,31 @@ fn apply_params(s: &Session, slot: &mut PluginSlot, ins: &soundcraft_model::Inse
         }
         val
     });
+}
+
+/// Follows the automation lanes of insert slot `i`, for a block whose stored values were
+/// already pushed (see [`apply_params`]).
+fn apply_automated(s: &Session, slot: &mut PluginSlot, ins: &soundcraft_model::Insert, t: &Track, i: usize, pos: Samples) {
+    let Ok(slot_u8) = u8::try_from(i) else { return };
+    if t.automation.is_empty() || !reads(s, t) {
+        return;
+    }
+    for l in &t.automation {
+        let AutoParam::Plugin { slot: at, param } = &l.param else { continue };
+        if *at != slot_u8 || l.points.is_empty() {
+            continue;
+        }
+        let Some(base) = ins.params.get(param) else { continue };
+        // `applied_keys` is the stored map's keys in order: sorted.
+        let Ok(k) = slot.applied_keys.binary_search(param) else { continue };
+        let val = l.value_at(pos, *base);
+        if let Some(last) = slot.applied.get_mut(k)
+            && val.to_bits() != last.to_bits()
+        {
+            slot.plugin.set_param(param, val);
+            *last = val;
+        }
+    }
 }
 
 /// Sends each stored param (as mapped by `value`) to the plugin when it changed since last time.
@@ -2769,6 +3018,119 @@ mod tests {
             pl.clips.push(Clip::audio(id, "dc", SourceId(900), 0, 0, frames as i64));
         }
         t
+    }
+
+    #[test]
+    fn external_param_sync_pushes_stored_values_per_epoch_and_automation_every_block() {
+        let (mut s, t) = session_with_dc(0.5, 120_000);
+        let mut ins = Insert::new("gain");
+        ins.params.insert("gain".into(), -6.0);
+        s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+        let mut m = MixEngine::new(48_000.0, 64);
+        m.set_external_param_sync(true);
+        let mut out = vec![vec![0.0; 64]; 2];
+        let mut level = |m: &mut MixEngine, s: &Session, pos: &mut i64| {
+            for _ in 0..400 {
+                m.render(s, *pos, 64, &mut out);
+                *pos += 64;
+            }
+            out[0][63]
+        };
+        let mut pos = 0;
+        let a = level(&mut m, &s, &mut pos);
+        // A stored change reaches the plugin once the owner says the session changed.
+        s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().params.insert("gain".into(), -12.0);
+        m.mark_params_changed();
+        let b = level(&mut m, &s, &mut pos);
+        assert!((b / a - 0.5).abs() < 0.02, "-12 dB vs -6 dB: {b} / {a}");
+        // Automation is followed every block, without a new epoch.
+        let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Plugin { slot: 0, param: "gain".into() });
+        lane.set_point(0, -6.0);
+        s.track_mut(t).unwrap().automation.push(lane);
+        let c = level(&mut m, &s, &mut pos);
+        assert!((c / a - 1.0).abs() < 0.02, "automated -6 dB: {c} / {a}");
+    }
+
+    #[test]
+    fn inactive_tracks_and_inserts_get_no_plugin_instance() {
+        let mut s = Session::default();
+        let a = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let b = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        for t in [a, b] {
+            let tr = s.track_mut(t).unwrap();
+            tr.mixer.inserts[0] = Some(Insert::new("clap:test.fake"));
+            tr.mixer.inserts[1] = Some(Insert::new("clap:test.fake"));
+        }
+        assert_eq!(instance_slots(&s).len(), 4);
+        s.track_mut(a).unwrap().inactive = true;
+        s.track_mut(b).unwrap().mixer.inserts[1].as_mut().unwrap().active = false;
+        let slots: Vec<(TrackId, usize)> = instance_slots(&s).iter().map(|x| (x.track, x.slot)).collect();
+        assert_eq!(slots, vec![(b, 0)]);
+    }
+
+    /// A track with a burst at 0, then silence, then sound again at 9 s, through `plugin`.
+    fn burst_session(plugin: &str) -> Session {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let mut ch = vec![0.0f32; 48_000 * 10];
+        for (i, x) in ch.iter_mut().enumerate().take(4_800) {
+            *x = ((i as f32) * 0.05).sin() * 0.5;
+        }
+        for (i, x) in ch.iter_mut().enumerate().skip(48_000 * 9) {
+            *x = ((i as f32) * 0.03).sin() * 0.5;
+        }
+        s.pool.insert(SourceId(901), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![ch] })));
+        let id = s.new_clip_id();
+        if let Some(pl) = s.track_mut(t).and_then(|t| t.playlist_mut()) {
+            pl.clips.push(Clip::audio(id, "burst", SourceId(901), 0, 0, 48_000 * 10));
+        }
+        s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new(plugin));
+        s
+    }
+
+    #[test]
+    fn smart_disable_sleeps_on_silence_without_changing_the_sound() {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for plugin in ["plate_reverb", "mod_delay", "compressor"] {
+            let s = burst_session(plugin);
+            let range = Range::new(0, 48_000 * 10);
+            set_smart_disable(false);
+            let full = render_range(&s, range, 256);
+            set_smart_disable(true);
+            let smart = render_range(&s, range, 256);
+            let wake = 48_000 * 9;
+            for (a, b) in full.iter().zip(&smart) {
+                // Up to the sound coming back, the same samples (silence below -120 dB aside).
+                let first = a.iter().zip(b).position(|(x, y)| (x - y).abs() > 2e-6);
+                assert!(first.is_none_or(|i| i >= wake), "{plugin}: changed before waking, at {first:?}");
+                // After it, the same loudness in every 50 ms (a modulated effect may continue at
+                // another phase of its modulation) and no click.
+                for (wa, wb) in a[wake..].chunks(2_400).zip(b[wake..].chunks(2_400)) {
+                    let rms = |w: &[f32]| (w.iter().map(|x| x * x).sum::<f32>() / w.len() as f32).sqrt();
+                    let (ra, rb) = (rms(wa), rms(wb));
+                    assert!((ra - rb).abs() <= 0.05 * ra.max(rb) + 1e-5, "{plugin}: loudness {rb} vs {ra}");
+                }
+                let jump = |w: &[f32]| w.windows(2).map(|p| (p[1] - p[0]).abs()).fold(0.0f32, f32::max);
+                assert!(jump(&b[wake - 256..wake + 4_800]) <= jump(&a[wake - 256..wake + 4_800]) * 1.1 + 1e-4, "{plugin}: click on waking");
+            }
+            // The sound at 9 s comes through at once: the plugin woke in its first block.
+            assert!(smart[0][48_000 * 9 + 300].abs() > 1e-3 || smart[0][48_000 * 9 + 2_000].abs() > 1e-3, "{plugin}: woke late");
+        }
+        // And it really sleeps: fewer process calls than blocks over the silence (a compressor:
+        // no tail, so it sleeps 4 s after the burst).
+        let s = burst_session("compressor");
+        let mut m = MixEngine::new(48_000.0, 256);
+        let mut out = vec![vec![0.0; 256]; 2];
+        for b in 0..(48_000 * 8 / 256) {
+            m.render(&s, b * 256, 256, &mut out);
+        }
+        let calls: u32 = m.strips.values().flat_map(|st| st.plugins.iter().flatten()).map(|p| p.time.2).sum();
+        assert!(calls < (48_000 * 8 / 256) as u32 - 20, "{calls} calls: never slept");
+        let asleep = m.strips.values().flat_map(|st| st.plugins.iter().flatten()).any(|p| p.asleep);
+        assert!(asleep);
+        m.reset();
+        assert!(!m.strips.values().flat_map(|st| st.plugins.iter().flatten()).any(|p| p.asleep), "Play/Stop/Locate wakes it");
     }
 
     #[test]

@@ -32,6 +32,8 @@ pub struct ClapPlugin {
     info: &'static PluginInfo,
     /// CLAP id of each `info.params` entry (same order).
     ids: Vec<u32>,
+    /// `info.params` index of each parameter id: `set_param` without a linear search.
+    index: std::collections::HashMap<&'static str, usize>,
     values: Vec<f32>,
     /// Pending events, kept sorted by time (stable for equal times). Never grows past `EVENT_CAP`.
     queue: Vec<Event>,
@@ -57,6 +59,7 @@ impl ClapPlugin {
         let ids: Vec<u32> = info.params.iter().map(|p| p.id.parse::<u32>().unwrap_or(u32::MAX)).collect();
         let values = info.params.iter().zip(&ids).map(|(p, id)| inst.param_value(*id).map_or(p.default, |v| p.clamp(v as f32))).collect();
         ClapPlugin {
+            index: info.params.iter().enumerate().map(|(i, p)| (p.id, i)).collect(),
             inst,
             info,
             ids,
@@ -264,7 +267,7 @@ impl Plugin for ClapPlugin {
     }
 
     fn set_param(&mut self, id: &str, value: f32) -> bool {
-        let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return false };
+        let Some(&i) = self.index.get(id) else { return false };
         let (Some(pi), Some(&cid)) = (self.info.params.get(i), self.ids.get(i)) else { return false };
         let v = pi.clamp(value);
         if let Some(slot) = self.values.get_mut(i) {
@@ -280,7 +283,7 @@ impl Plugin for ClapPlugin {
     }
 
     fn param(&self, id: &str) -> Option<f32> {
-        let i = self.info.params.iter().position(|p| p.id == id)?;
+        let i = *self.index.get(id)?;
         self.values.get(i).copied()
     }
 

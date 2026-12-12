@@ -45,6 +45,13 @@ pub struct Vst3Plugin {
     values: Vec<f32>,
     /// Normalized values waiting for the next block (coalesced per id; bounded).
     pending: Vec<(u32, f64)>,
+    /// Where each parameter (by `info.params` index) sits in `pending` (`u32::MAX`: not there),
+    /// and the parameter index of each `pending` entry: coalescing without a search, which
+    /// with thousands of parameters cost milliseconds on the audio thread.
+    pending_slot: Vec<u32>,
+    pending_idx: Vec<usize>,
+    /// `info.params` index of each parameter id: `set_param` without a linear search.
+    index: std::collections::HashMap<&'static str, usize>,
     /// Host-set normalized values the controller has not seen yet (same order as `ids`; the bits
     /// of an `f64`, or [`SYNCED`]). `set_param` may run on the audio thread, so it never calls the
     /// controller; the state reader, which already does, hands them over first.
@@ -80,6 +87,37 @@ pub struct Vst3Plugin {
 }
 
 impl Vst3Plugin {
+    /// Empties `pending`, clearing the slots its entries held.
+    fn pending_clear(&mut self) {
+        for &i in &self.pending_idx {
+            if let Some(s) = self.pending_slot.get_mut(i) {
+                *s = u32::MAX;
+            }
+        }
+        self.pending_idx.clear();
+        self.pending.clear();
+    }
+
+    /// Queues normalized value `n` of parameter `i` (VST3 id `vid`) for the next block, replacing
+    /// one already queued; dropped when the queue is full.
+    fn pending_set(&mut self, i: usize, vid: u32, n: f64) {
+        match self.pending_slot.get(i).copied() {
+            Some(k) if k != u32::MAX => {
+                if let Some(e) = self.pending.get_mut(k as usize) {
+                    e.1 = n;
+                }
+            }
+            Some(_) if self.pending.len() < self.pending.capacity().min(self.pending_idx.capacity()) => {
+                if let Some(s) = self.pending_slot.get_mut(i) {
+                    *s = u32::try_from(self.pending.len()).unwrap_or(u32::MAX);
+                }
+                self.pending.push((vid, n));
+                self.pending_idx.push(i);
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn new(inst: Instance, info: &'static PluginInfo) -> Vst3Plugin {
         let ids: Vec<u32> = info.params.iter().map(|p| p.id.parse::<u32>().unwrap_or(u32::MAX)).collect();
         let maps: Vec<Mapping> = info
@@ -108,6 +146,9 @@ impl Vst3Plugin {
             info,
             values: Vec::with_capacity(ids.len()),
             pending: Vec::with_capacity(ids.len().min(PARAM_QUEUE_CAP)),
+            pending_slot: vec![u32::MAX; ids.len()],
+            pending_idx: Vec::with_capacity(ids.len().min(PARAM_QUEUE_CAP)),
+            index: info.params.iter().enumerate().map(|(i, p)| (p.id, i)).collect(),
             unsynced: ids.iter().map(|_| AtomicU64::new(SYNCED)).collect(),
             mirror,
             notes: Vec::with_capacity(EVENT_CAP),
@@ -201,7 +242,7 @@ impl Vst3Plugin {
                 *slot = pi.clamp(v);
             }
         }
-        self.pending.clear();
+        self.pending_clear();
         for u in self.unsynced.iter() {
             u.store(SYNCED, Ordering::Relaxed);
         }
@@ -270,10 +311,10 @@ impl Plugin for Vst3Plugin {
             }
         }
         // Re-send every value so a re-activated plugin matches the session.
-        self.pending.clear();
+        self.pending_clear();
         for i in 0..self.ids.len().min(PARAM_QUEUE_CAP) {
             if let (Some(&id), Some(n)) = (self.ids.get(i), self.values.get(i).and_then(|&v| self.normalized_from_plain(i, v))) {
-                self.pending.push((id, n));
+                self.pending_set(i, id, n);
             }
         }
     }
@@ -293,7 +334,7 @@ impl Plugin for Vst3Plugin {
     }
 
     fn set_param(&mut self, id: &str, value: f32) -> bool {
-        let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return false };
+        let Some(&i) = self.index.get(id) else { return false };
         let (Some(pi), Some(&vid)) = (self.info.params.get(i), self.ids.get(i)) else { return false };
         let v = pi.clamp(value);
         if let Some(slot) = self.values.get_mut(i) {
@@ -303,16 +344,12 @@ impl Plugin for Vst3Plugin {
         if let Some(u) = self.unsynced.get(i) {
             u.store(n.to_bits(), Ordering::Relaxed);
         }
-        if let Some(e) = self.pending.iter_mut().find(|(pid, _)| *pid == vid) {
-            e.1 = n;
-        } else if self.pending.len() < self.pending.capacity() {
-            self.pending.push((vid, n));
-        }
+        self.pending_set(i, vid, n);
         true
     }
 
     fn param(&self, id: &str) -> Option<f32> {
-        let i = self.info.params.iter().position(|p| p.id == id)?;
+        let i = *self.index.get(id)?;
         self.values.get(i).copied()
     }
 
@@ -328,7 +365,7 @@ impl Plugin for Vst3Plugin {
             }
         }
         let _ = self.inst.process(n, &mut self.inputs, &mut self.outputs, &self.pending, &[], &[], 0, self.position, None);
-        self.pending.clear();
+        self.pending_clear();
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
@@ -408,7 +445,7 @@ impl Plugin for Vst3Plugin {
                 self.position,
                 self.transport.as_ref(),
             );
-            self.pending.clear();
+            self.pending_clear();
             self.notes.drain(..k);
             self.position = self.position.saturating_add(i64::try_from(n).unwrap_or(0));
             match r {

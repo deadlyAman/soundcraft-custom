@@ -1170,8 +1170,8 @@ fn place_plugins(s: &mut Session, inserts: &[PtxInsert], tracks: &HashMap<String
                     && let Some(cell) = slots.get_mut(i)
                 {
                     let mut insert = soundcraft_model::Insert::new(id.clone());
-                    insert.state = state.as_deref().map(soundcraft_model::b64::encode);
-                    insert.params.clone_from(&params);
+                    insert.state = state.as_deref().map(|b| soundcraft_model::b64::encode(b).into());
+                    insert.params = params.clone().into();
                     insert.preset = format!("from {}", ins.plugin);
                     insert.bypass = ins.bypassed;
                     *cell = Some(insert);
@@ -1195,7 +1195,7 @@ fn place_plugins(s: &mut Session, inserts: &[PtxInsert], tracks: &HashMap<String
                     && let Some(cell) = slots.get_mut(i)
                 {
                     let mut insert = soundcraft_model::Insert::new(builtin.to_string());
-                    insert.params.clone_from(&params);
+                    insert.params = params.clone().into();
                     insert.preset = format!("from {}", ins.plugin);
                     insert.bypass = ins.bypassed;
                     *cell = Some(insert);
@@ -1227,8 +1227,8 @@ fn place_plugins(s: &mut Session, inserts: &[PtxInsert], tracks: &HashMap<String
                         && let Some(cell) = slots.get_mut(i)
                     {
                         let mut insert = soundcraft_model::Insert::new(id.clone());
-                        insert.state = state.as_deref().map(soundcraft_model::b64::encode);
-                        insert.params.clone_from(&params);
+                        insert.state = state.as_deref().map(|b| soundcraft_model::b64::encode(b).into());
+                        insert.params = params.clone().into();
                         if variant {
                             insert.preset = format!("from {}", ins.plugin);
                         }

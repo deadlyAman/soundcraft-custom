@@ -35,6 +35,9 @@ pub struct AudioConfig {
     /// Render every track on one thread instead of sharing them out to the worker pool. Off by
     /// default (the pool is faster on big sessions); on avoids cross-thread waits at tiny buffers.
     pub serial_mixing: bool,
+    /// Keep every plugin running even while no sound passes through it. Off by default: smart
+    /// disable skips a plugin after its input and output were silent for a few seconds.
+    pub smart_disable_off: bool,
     /// The sample format new recordings are written in (WAV).
     pub record_depth: RecordDepth,
 }
@@ -257,6 +260,7 @@ mod tests {
             sample_rate: Some(48_000),
             buffer_size: Some(256),
             serial_mixing: true,
+            smart_disable_off: true,
             record_depth: RecordDepth::Int24,
         };
         let s = serde_json::to_string(&c).unwrap();

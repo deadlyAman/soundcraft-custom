@@ -694,7 +694,7 @@ impl SoundApp {
     }
 
     /// The stored parameter values of every insert whose plugin editor is open.
-    fn editor_params(&self) -> Vec<(TrackId, usize, std::collections::BTreeMap<String, f32>)> {
+    fn editor_params(&self) -> Vec<(TrackId, usize, soundcraft_model::ParamMap)> {
         let Some(p) = &self.player else { return Vec::new() };
         let mut out = Vec::new();
         for t in &self.engine.session().tracks {
@@ -711,7 +711,7 @@ impl SoundApp {
 
     /// After an undo or redo, shows the parameter values it changed in the open plugin editors (a
     /// stopped mixer hands nothing to the plugin). A value no longer stored shows the default.
-    fn show_undone_params(&self, before: Vec<(TrackId, usize, std::collections::BTreeMap<String, f32>)>) {
+    fn show_undone_params(&self, before: Vec<(TrackId, usize, soundcraft_model::ParamMap)>) {
         let Some(p) = &self.player else { return };
         let s = self.engine.session();
         for (t, slot, old) in before {
