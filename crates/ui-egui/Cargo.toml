@@ -33,6 +33,7 @@ image.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ureq.workspace = true
 zip = { workspace = true, features = ["deflate-flate2-zlib-rs"] }
+crc32fast = "1"
 
 [dev-dependencies]
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
