@@ -12,7 +12,7 @@ soundcraft-dsp.workspace = true
 log.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Foundation",
     "Graphics",
     "Graphics_Capture",

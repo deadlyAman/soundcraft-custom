@@ -15,7 +15,7 @@ thiserror.workspace = true
 log.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-libloading = "0.8"
+libloading = "0.9"
 
 # An isolated unsafe helper crate (craftrules never-crash), like soundcraft-vst3-host: this crate
 # opts out of the workspace `unsafe_code = "forbid"` for itself only. It denies unsafe everywhere
