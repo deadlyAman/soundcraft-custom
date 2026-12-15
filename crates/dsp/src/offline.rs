@@ -653,6 +653,222 @@ fn render(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f32, out_len: u
     out
 }
 
+// ---- Offline clip-editor ops (shared by the Clip Editor preview and `clip.editor_render`).
+
+/// One kind of op in an editor chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpKind {
+    /// Flips samples within the buffer (`mix` crossfades wet/dry).
+    Reverse,
+    /// Pitch shifted one octave down (`mix` crossfades with the original).
+    OctaveDown,
+    /// Pitch shifted one octave up.
+    OctaveUp,
+    /// Scales every sample by `a` dB (no mix).
+    Gain,
+    /// Mod delay: `a` = time ms, `b` = feedback %, `mix` = the plugin's own mix.
+    Delay,
+    /// Room reverb: `a` = size %, `mix` = the plugin's own mix.
+    ReverbRoom,
+    /// Plate reverb.
+    ReverbPlate,
+    /// Plate reverb run backwards: a swell that leads into the sound, starting before it.
+    /// `a` = size %, `mix` = the plugin's own mix.
+    ReverseReverb,
+}
+
+impl OpKind {
+    /// Every kind, in menu order.
+    pub const ALL: [OpKind; 8] = [
+        OpKind::Reverse,
+        OpKind::OctaveDown,
+        OpKind::OctaveUp,
+        OpKind::Gain,
+        OpKind::Delay,
+        OpKind::ReverbRoom,
+        OpKind::ReverbPlate,
+        OpKind::ReverseReverb,
+    ];
+
+    /// Name shown in the editor.
+    pub fn label(self) -> &'static str {
+        match self {
+            OpKind::Reverse => "Reverse",
+            OpKind::OctaveDown => "Octave Down",
+            OpKind::OctaveUp => "Octave Up",
+            OpKind::Gain => "Gain",
+            OpKind::Delay => "Delay",
+            OpKind::ReverbRoom => "Room Reverb",
+            OpKind::ReverbPlate => "Plate Reverb",
+            OpKind::ReverseReverb => "Reverse Reverb",
+        }
+    }
+
+    /// Wire name used in the `ops` array of `clip.editor_render`.
+    pub fn wire(self) -> &'static str {
+        match self {
+            OpKind::Reverse => "reverse",
+            OpKind::OctaveDown => "octave_down",
+            OpKind::OctaveUp => "octave_up",
+            OpKind::Gain => "gain",
+            OpKind::Delay => "delay",
+            OpKind::ReverbRoom => "reverb_room",
+            OpKind::ReverbPlate => "reverb_plate",
+            OpKind::ReverseReverb => "reverse_reverb",
+        }
+    }
+
+    pub fn from_wire(name: &str) -> Option<OpKind> {
+        OpKind::ALL.into_iter().find(|k| k.wire() == name)
+    }
+
+    /// Plugin id when the kind renders through a plugin.
+    pub fn plugin_id(self) -> Option<&'static str> {
+        match self {
+            OpKind::Delay => Some("mod_delay"),
+            OpKind::ReverbRoom => Some("room_reverb"),
+            OpKind::ReverbPlate | OpKind::ReverseReverb => Some("plate_reverb"),
+            _ => None,
+        }
+    }
+}
+
+/// One op applied offline to a rendered clip buffer. `mix` is 0..1 wet/dry for reverse/octave and
+/// the plugin's own mix for delay/reverb; `a`/`b` are kind parameters (delay: time ms / feedback %,
+/// reverb: size %, gain: dB).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EditorOp {
+    pub kind: OpKind,
+    pub mix: f32,
+    pub a: f32,
+    pub b: f32,
+}
+
+impl EditorOp {
+    /// Fresh op with per-kind defaults (delay 250 ms / 30 % feedback, reverb size 50 %, gain 0 dB;
+    /// reverse/octave full wet).
+    pub fn fresh(kind: OpKind) -> Self {
+        match kind {
+            OpKind::Delay => Self { kind, mix: 0.5, a: 250.0, b: 30.0 },
+            OpKind::ReverbRoom | OpKind::ReverbPlate | OpKind::ReverseReverb => Self { kind, mix: 0.5, a: 50.0, b: 0.0 },
+            _ => Self { kind, mix: 1.0, a: 0.0, b: 0.0 },
+        }
+    }
+}
+
+/// Crossfades `wet` over `dry` (same channel count and frame count required).
+fn blend_wet(dry: &[Vec<f32>], wet: &[Vec<f32>], m: f32) -> Vec<Vec<f32>> {
+    dry.iter().zip(wet).map(|(d, w)| d.iter().zip(w).map(|(a, b)| a * (1.0 - m) + b * m).collect()).collect()
+}
+
+/// Applies `ops` in order to the rendered clip buffer (`ch`). Reverse/octave/gain keep the length;
+/// delay/reverb run through their plugin and extend by its tail (capped at 60 s inside
+/// [`apply_plugin_with_tail`]); reverse reverb extends backwards.
+///
+/// Returns the audio and its lead: how many samples of it come before the clip's original start,
+/// so the caller can keep the original material where it was on the timeline.
+pub fn apply_editor_ops(ch: &[Vec<f32>], sample_rate: f32, ops: &[EditorOp]) -> (Vec<Vec<f32>>, usize) {
+    let sr = sane_sr(sample_rate);
+    let mut buf = ch.to_vec();
+    let frames = max_len(ch);
+    let mut lead = 0usize;
+    let flip = |x: &mut [Vec<f32>]| x.iter_mut().for_each(|c| c.reverse());
+    for op in ops {
+        match op.kind.plugin_id() {
+            Some(pid) => {
+                let mut p = match crate::plugins::instantiate(pid) {
+                    Some(p) => p,
+                    None => continue, // unknown id in the registry: leave the buffer alone
+                };
+                match op.kind {
+                    OpKind::Delay => {
+                        p.set_param("time", op.a.clamp(1.0, 2000.0));
+                        p.set_param("feedback", op.b.clamp(0.0, 95.0));
+                        p.set_param("mix", (op.mix * 100.0).clamp(0.0, 100.0));
+                    }
+                    OpKind::ReverbRoom | OpKind::ReverbPlate | OpKind::ReverseReverb => {
+                        p.set_param("size", op.a.clamp(0.0, 100.0));
+                        p.set_param("mix", (op.mix * 100.0).clamp(0.0, 100.0));
+                    }
+                    _ => {}
+                }
+                if op.kind == OpKind::ReverseReverb {
+                    let before = max_len(&buf);
+                    let word = word_start(&buf, sr);
+                    flip(&mut buf);
+                    buf = apply_plugin_with_tail(&buf, &mut *p, sr);
+                    flip(&mut buf);
+                    // Slide the whole swell so that it crests where the word starts.
+                    let added = max_len(&buf).saturating_sub(before);
+                    let crest = loudest(&buf, sr, added + word + (sr * 0.3) as usize);
+                    if crest < word {
+                        buf.iter_mut().for_each(|c| {
+                            c.splice(0..0, std::iter::repeat_n(0.0, word - crest));
+                        });
+                    }
+                    lead += crest.saturating_sub(word);
+                } else {
+                    buf = apply_plugin_with_tail(&buf, &mut *p, sr);
+                }
+            }
+            None => match op.kind {
+                OpKind::Reverse => {
+                    let m = op.mix.clamp(0.0, 1.0);
+                    if m > 0.0 {
+                        let wet: Vec<Vec<f32>> = buf.iter().map(|x| x.iter().rev().copied().collect()).collect();
+                        buf = if m >= 1.0 { wet } else { blend_wet(&buf, &wet, m) };
+                        // What trailed the clip now leads it, and the other way round.
+                        lead = max_len(&buf).saturating_sub(lead + frames);
+                    }
+                }
+                OpKind::OctaveDown | OpKind::OctaveUp => {
+                    let m = op.mix.clamp(0.0, 1.0);
+                    if m > 0.0 {
+                        let semis = if op.kind == OpKind::OctaveDown { -12.0 } else { 12.0 };
+                        let mut wet = pitch_shift(&buf, semis, sr);
+                        for (w, d) in wet.iter_mut().zip(buf.iter()) {
+                            w.resize(d.len(), 0.0);
+                        }
+                        buf = if m >= 1.0 { wet } else { blend_wet(&buf, &wet, m) };
+                    }
+                }
+                OpKind::Gain => {
+                    let g = 10f32.powf(op.a.clamp(-72.0, 72.0) / 20.0);
+                    for x in &mut buf {
+                        for sample in x.iter_mut() {
+                            *sample *= g;
+                        }
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    (buf, lead)
+}
+
+/// RMS of every 20 ms of `buf`, stepping 5 ms: (first sample, level).
+fn levels(buf: &[Vec<f32>], sr: f32) -> impl Iterator<Item = (usize, f32)> {
+    let (window, hop) = (((sr * 0.02) as usize).max(1), ((sr * 0.005) as usize).max(1));
+    (0..max_len(buf)).step_by(hop).map(move |at| {
+        let x = buf.iter().flat_map(|c| c.iter().skip(at).take(window));
+        (at, (x.map(|v| v * v).sum::<f32>() / (window * buf.len().max(1)) as f32).sqrt())
+    })
+}
+
+/// Where the voice starts: the first stretch above a third of the loudest one, so a breath or room
+/// noise in front does not count.
+fn word_start(buf: &[Vec<f32>], sr: f32) -> usize {
+    let top = levels(buf, sr).fold(0.0f32, |m, (_, v)| m.max(v));
+    levels(buf, sr).find(|(_, v)| *v > top * 0.35).map_or(0, |(at, _)| at)
+}
+
+/// Middle of the loudest 20 ms that starts before `end`.
+fn loudest(buf: &[Vec<f32>], sr: f32, end: usize) -> usize {
+    let best = levels(buf, sr).take_while(|(at, _)| *at < end).max_by(|a, b| a.1.total_cmp(&b.1));
+    best.map_or(0, |(at, _)| at + (sr * 0.01) as usize)
+}
+
 /// Peak level of the buffers in dBFS (-144 for silence).
 pub fn peak_db(ch: &[Vec<f32>]) -> f32 {
     gain_to_db(peak(ch))
@@ -679,5 +895,55 @@ mod tests {
         assert_eq!(ch[0][99], 0.0);
         assert_eq!(ch[0][50], 1.0);
         fade(&mut ch, 1000, 1000, FadeShape::SCurve);
+    }
+
+    #[test]
+    fn editor_ops_reverse_flips() {
+        let ch = vec![vec![1.0f32, 2.0, 3.0]];
+        let (out, _) = apply_editor_ops(&ch, 48000.0, &[EditorOp { kind: OpKind::Reverse, mix: 1.0, a: 0.0, b: 0.0 }]);
+        assert_eq!(out[0], vec![3.0, 2.0, 1.0]);
+        let (mid, _) = apply_editor_ops(&ch, 48000.0, &[EditorOp { kind: OpKind::Reverse, mix: 0.5, a: 0.0, b: 0.0 }]);
+        assert!((mid[0][0] - 2.0).abs() < 1e-6); // (dry + wet) / 2
+    }
+
+    #[test]
+    fn editor_ops_gain_scales() {
+        let ch = vec![vec![0.5f32; 4]];
+        let (out, _) = apply_editor_ops(&ch, 48000.0, &[EditorOp { kind: OpKind::Gain, mix: 1.0, a: 6.02, b: 0.0 }]);
+        assert!((out[0][0] - 1.0).abs() < 0.05); // ~+6 dB doubles the level
+    }
+
+    #[test]
+    fn editor_ops_delay_echoes_at_the_right_offset() {
+        let sr = 48000.0;
+        let mut ch = vec![vec![0.0f32; 3000]];
+        ch[0][0] = 1.0;
+        let (out, lead) = apply_editor_ops(&ch, sr, &[EditorOp { kind: OpKind::Delay, mix: 1.0, a: 50.0, b: 0.0 }]);
+        assert_eq!(lead, 0);
+        let at = out[0].iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).map(|x| x.0).unwrap_or(0);
+        assert!(at.abs_diff(2400) <= 24, "echo at {at}");
+    }
+
+    #[test]
+    fn editor_ops_reverse_reverb_swells_before_the_clip() {
+        let mut ch = vec![vec![0.0f32; 2000]];
+        ch[0][0] = 1.0;
+        let op = EditorOp::fresh(OpKind::ReverseReverb);
+        let (out, lead) = apply_editor_ops(&ch, 48000.0, &[op]);
+        assert!(lead > 48_000);
+        assert!(out[0].len() > lead);
+        assert!(out[0][..lead].iter().any(|v| v.abs() > 1e-4));
+        // A breath, then the word: the swell crests on the word, not on the breath.
+        let mut spoken = vec![vec![0.0f32; 48_000]];
+        for (i, v) in spoken[0].iter_mut().enumerate().take(24_000).skip(4800) {
+            let gain = if i < 14_400 { 0.08 } else { 0.5 };
+            *v = (i as f32 * 0.05).sin() * gain;
+        }
+        let (out, lead) = apply_editor_ops(&spoken, 48000.0, &[EditorOp { mix: 1.0, ..op }]);
+        let crest = loudest(&out, 48000.0, out[0].len());
+        assert!(crest.abs_diff(lead + 14_400) < 1500, "{crest} vs {}", lead + 14_400);
+        // Reversing afterwards turns the lead-in into a tail.
+        let (_, lead2) = apply_editor_ops(&ch, 48000.0, &[op, EditorOp::fresh(OpKind::Reverse)]);
+        assert_eq!(lead2, 0);
     }
 }

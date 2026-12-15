@@ -1136,9 +1136,8 @@ fn place_plugins(s: &mut Session, inserts: &[PtxInsert], tracks: &HashMap<String
         if targets.is_empty() {
             continue;
         }
-        let mono = targets.first().and_then(|(t, _)| s.track(*t)).is_some_and(|t| t.format.channels() == 1);
-        // A mono-in/stereo-out insert takes the plugin's stereo version.
-        let stereo = !mono || ins.stereo_out;
+        // Plugins always run in stereo, on mono tracks too: take the plugin's stereo version.
+        let stereo = true;
         let lanes = shifted(&ins.automation, shift);
         // Auto-Tune Live (and an older Auto-Tune Pro) becomes Xpitch when the user chose that, with
         // the settings that can be read.
@@ -1233,7 +1232,6 @@ fn place_plugins(s: &mut Session, inserts: &[PtxInsert], tracks: &HashMap<String
                             insert.preset = format!("from {}", ins.plugin);
                         }
                         insert.bypass = ins.bypassed;
-                        insert.stereo = mono && ins.stereo_out;
                         *cell = Some(insert);
                         add_lanes(t, i, &lanes);
                     }

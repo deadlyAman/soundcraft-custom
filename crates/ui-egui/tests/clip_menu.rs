@@ -51,13 +51,13 @@ fn clip_menu_stays_open_while_moving_onto_delete() {
         step(&mut h);
     }
     // Move (no click) into the menu, as a real pointer would, so the lane loses its hover.
-    for (x, y) in [(900.0, 300.0), (907.0, 442.0)] {
+    for (x, y) in [(900.0, 300.0), (907.0, 460.0)] {
         h.state_mut().synthetic.push(Event::PointerMoved(pos2(x, y)));
         for _ in 0..10 {
             step(&mut h);
         }
     }
-    press(&mut h, 907.0, 442.0, PointerButton::Primary);
+    press(&mut h, 907.0, 460.0, PointerButton::Primary);
     for _ in 0..15 {
         step(&mut h);
     }

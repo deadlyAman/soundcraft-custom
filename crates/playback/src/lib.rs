@@ -2792,7 +2792,8 @@ mod tests {
         s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:does.not.exist"));
         s.track_mut(t).unwrap().mixer.inserts[1] = Some(Insert::new("gain"));
         assert!(side.prepare(&s).is_empty(), "the plugin is not installed; built-ins stay with the engine");
-        assert_eq!(side.shadow.get(&(t, 0)), Some(&("clap:does.not.exist".to_string(), 1, false)));
+        // Plugins on a mono track run in stereo.
+        assert_eq!(side.shadow.get(&(t, 0)), Some(&("clap:does.not.exist".to_string(), 2, false)));
         assert!(side.prepare(&s).is_empty());
         assert_eq!(side.shadow.len(), 1, "failures are remembered, not retried every update");
         s.track_mut(t).unwrap().mixer.inserts[0] = None;

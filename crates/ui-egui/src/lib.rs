@@ -5,6 +5,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod bounce;
+pub mod clip_editor;
 pub mod control;
 pub mod credits;
 pub mod data_dirs;
@@ -429,6 +430,8 @@ pub struct SoundApp {
     pub(crate) zip: Option<zip_session::ZipJob>,
     pub(crate) drop_preview: file_drop::DropPreview,
     sample_reads: Vec<sampler_window::SampleRead>,
+    /// The "Open in Editor" window, while open.
+    pub clip_editor: Option<clip_editor::ClipEditor>,
     synthetic_grace: u32,
     control_rx: Option<Receiver<ControlRequest>>,
     pending_shots: Vec<control::PendingShot>,
@@ -567,6 +570,7 @@ impl SoundApp {
             zip: None,
             drop_preview: file_drop::DropPreview::default(),
             sample_reads: Vec::new(),
+            clip_editor: None,
             synthetic_grace: 0,
             control_rx: None,
             pending_shots: Vec::new(),
@@ -618,7 +622,10 @@ impl SoundApp {
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             return r;
         }
-        if id.starts_with("session.save") || id.starts_with("file.bounce") || matches!(id, "track.save_preset" | "track.copy_preset") {
+        if id.starts_with("session.save")
+            || id.starts_with("file.bounce")
+            || matches!(id, "track.save_preset" | "track.copy_preset" | "mix.export_fst")
+        {
             // Third-party plugins keep state the session can't see: store it first.
             self.capture_plugin_states();
         }
@@ -941,6 +948,33 @@ impl SoundApp {
         if let Err(e) = self.open_slot_editor(track, slot) {
             self.ui.status = format!("Reload: {e}");
         }
+    }
+
+    /// Loads an FL Studio preset (`mix.import_fst`) onto `track`, into `slot` for a plugin preset,
+    /// then recreates the plugins of the slots it set from their new settings. Editors that were
+    /// open reopen.
+    pub fn load_fl_preset(&mut self, track: TrackId, slot: Option<usize>, path: &str) -> Result<Value, String> {
+        let r = self.run("mix.import_fst", json!({"path": path, "track": track.0, "slot": slot}))?;
+        let slots: Vec<usize> = r["slots"].as_array().into_iter().flatten().filter_map(Value::as_u64).map(|n| n as usize).collect();
+        let Some(p) = &self.player else { return Ok(r) };
+        let open: Vec<usize> = slots.iter().copied().filter(|&s| p.editor_open(track, s)).collect();
+        for &s in &slots {
+            p.forget_instance(track, s);
+        }
+        p.update_session(self.engine.session_arc());
+        p.finish_loading();
+        for s in open {
+            let _ = self.open_slot_editor(track, s);
+        }
+        Ok(r)
+    }
+
+    /// Where FL Studio keeps its presets (`Documents/Image-Line/FL Studio/Presets/<kind>`), when
+    /// that folder exists.
+    pub fn fl_preset_dir(kind: &str) -> Option<std::path::PathBuf> {
+        let docs = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(std::path::PathBuf::from)?.join("Documents");
+        let dir = docs.join("Image-Line").join("FL Studio").join("Presets").join(kind);
+        dir.is_dir().then_some(dir)
     }
 
     /// The plugin id in a slot: the track's instrument for the instrument slot, else its insert.
@@ -1951,6 +1985,7 @@ impl SoundApp {
             self.arrange_request = false;
             ctx.memory_mut(|m| m.reset_areas());
         }
+        clip_editor::keys(self, &ctx);
         shortcuts::handle(self, &ctx);
         self.sample_drop_targets.clear();
         self.audio_drop_lanes.clear();

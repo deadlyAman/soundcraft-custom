@@ -261,6 +261,17 @@ impl Plugin for Reverb {
         self.lfo = 0.0;
     }
 
+    fn skip(&mut self, frames: usize) {
+        // Step by step, as `process` does: the same phase to the last bit.
+        let inc = self.cfg.mod_hz / self.sr;
+        for _ in 0..frames {
+            self.lfo += inc;
+            if self.lfo >= 1.0 {
+                self.lfo -= 1.0;
+            }
+        }
+    }
+
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.ch.min(io.len());
         if ch == 0 {
@@ -338,5 +349,34 @@ impl Plugin for Reverb {
     fn tail_samples(&self) -> usize {
         let secs = self.p.v(2) * 1.3 + self.p.v(1) * 0.001 + 0.1;
         (secs * self.sr) as usize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Skipping silence (smart disable asleep) leaves a modulated plugin where processing that
+    /// silence would have: it wakes at the same modulation phase, in stereo too.
+    #[test]
+    fn skip_matches_processing_silence() {
+        for id in ["plate_reverb", "room_reverb", "mod_delay", "chorus", "flanger", "phaser"] {
+            let make = || {
+                let mut p = crate::create(id).unwrap();
+                p.prepare(48_000.0, 512, 2);
+                p
+            };
+            let (mut ran, mut skipped) = (make(), make());
+            for _ in 0..(48_000 * 3 / 512) {
+                let mut io = vec![vec![0.0f32; 512]; 2];
+                ran.process(&mut io, 512);
+            }
+            skipped.skip(48_000 * 3 / 512 * 512);
+            let burst: Vec<f32> = (0..4_800).map(|i| (i as f32 * 0.03).sin() * 0.5).collect();
+            let mut a = vec![burst.clone(); 2];
+            let mut b = vec![burst; 2];
+            ran.process(&mut a, 4_800);
+            skipped.process(&mut b, 4_800);
+            let worst = a.iter().flatten().zip(b.iter().flatten()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            assert!(worst < 1e-3, "{id}: {worst}");
+        }
     }
 }

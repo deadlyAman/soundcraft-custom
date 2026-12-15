@@ -55,11 +55,12 @@ fn clap_insert_renders_through_the_mix() {
     s.pool.insert(SourceId(77), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4800]] })));
     let id = s.new_clip_id();
     s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "dc", SourceId(77), 0, 0, 4800));
+    // A plugin makes the mono track stereo from it on (pan law changes): unity gain is the reference.
+    let r = e.execute("mix.insert", &json!({"track": t.0, "plugin": "clap:org.soundcraft.test.gain", "params": {"7": 1.0}})).unwrap();
+    assert_eq!(r["plugin"], "clap:org.soundcraft.test.gain");
     let dry = soundcraft_mix::render_range(e.session(), Range::new(0, 4800), 512)[0][2000];
     assert!(dry.abs() > 0.01);
-
-    let r = e.execute("mix.insert", &json!({"track": t.0, "plugin": "clap:org.soundcraft.test.gain", "params": {"7": 2.0}})).unwrap();
-    assert_eq!(r["plugin"], "clap:org.soundcraft.test.gain");
+    e.execute("mix.insert_param", &json!({"track": t.0, "slot": 0, "param": "7", "value": 2.0})).unwrap();
     let wet = soundcraft_mix::render_range(e.session(), Range::new(0, 4800), 512)[0][2000];
     assert!((wet - 2.0 * dry).abs() < 1e-4, "dry {dry} wet {wet}");
 
@@ -101,10 +102,11 @@ fn clap_state_is_captured_stored_and_restored_before_the_first_block() {
     assert_eq!(specs.len(), 1);
     let mut p = soundcraft_mix::create_instance(&specs[0].id, None, 48_000.0, 512, specs[0].ch).unwrap().plugin;
     p.set_param("7", 1.5);
-    let mut io = vec![vec![0.0f32; 64]];
+    assert_eq!(specs[0].ch, 2, "plugins on a mono track run in stereo");
+    let mut io = vec![vec![0.0f32; 64]; 2];
     p.process(&mut io, 64);
     let mut reader = p.state_reader().unwrap();
-    eng.adopt(vec![soundcraft_mix::PreparedInstance { track: t, slot: 0, id: gain.into(), ch: 1, plugin: p }]);
+    eng.adopt(vec![soundcraft_mix::PreparedInstance { track: t, slot: 0, id: gain.into(), ch: 2, plugin: p }]);
     eng.ensure_synced(e.session());
     let blob = reader.save_state().unwrap();
     e.execute("mix.insert_state", &json!({"track": t.0, "slot": 0, "state": soundcraft_model::b64::encode(&blob)})).unwrap();

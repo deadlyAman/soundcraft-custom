@@ -1095,6 +1095,16 @@ fn move_to_adjacent_track(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let n = if shuffle { ops::shuffle_clips(s, &ids, 0, &dest).map_err(|why| bad(ID, why))? } else { ops::move_clips(s, &ids, 0, &dest) };
     s.edit.selected_clips = ids;
+    // The edit selection goes along: on the tracks the clips left it would mark where they were.
+    let mut tracks: Vec<soundcraft_model::TrackId> = Vec::new();
+    for &t in &s.edit.selected_tracks {
+        let t = dest.iter().find(|(from, _)| *from == t).map_or(t, |&(_, to)| to);
+        if !tracks.contains(&t) {
+            tracks.push(t);
+        }
+    }
+    tracks.sort_by_key(|t| s.tracks.iter().position(|x| x.id == *t).unwrap_or(usize::MAX));
+    s.edit.selected_tracks = tracks;
     Ok(json!({"moved": n, "tracks": dest.iter().map(|(_, d)| d.0).collect::<Vec<_>>()}))
 }
 
@@ -1409,6 +1419,28 @@ mod tests {
         assert_eq!(e.session().edit.selected_clips, vec![a]);
         assert!(e.undo());
         assert_eq!(e.session(), &before);
+    }
+
+    #[test]
+    fn the_edit_selection_follows_clips_moved_to_another_track() {
+        // A Grabber click selects the clip's range on its track; Ctrl+click keeps the selection
+        // as it was. Either way nothing stays behind on the track the clip left.
+        for ctrl in [false, true] {
+            let (mut e, t, [a, ..]) = lanes();
+            e.execute("edit.select", &json!({"clips": [a.0]})).unwrap();
+            if ctrl {
+                let start = e.session().edit.selection.start;
+                e.execute("edit.select", &json!({"clips": [a.0], "keep_range": true, "start": start})).unwrap();
+            }
+            let range = e.session().edit.selection;
+            assert_eq!(e.session().edit.selected_tracks, vec![t[0]]);
+            e.execute("clip.move_to_adjacent_track", &json!({"direction": "down"})).unwrap();
+            assert_eq!(on(&e, a), (t[2], 1_000));
+            assert_eq!(e.session().edit.selected_tracks, vec![t[2]], "ctrl {ctrl}");
+            assert_eq!(e.session().edit.selection, range, "same time, the clip kept it");
+            e.execute("clip.move_to_adjacent_track", &json!({"direction": "up"})).unwrap();
+            assert_eq!(e.session().edit.selected_tracks, vec![t[0]]);
+        }
     }
 
     #[test]

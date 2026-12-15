@@ -238,6 +238,13 @@ impl Lfo {
         self.phase = 0.0;
     }
 
+    /// Advances by `frames` steps of `inc` cycles, step by step: the same phase as ticking.
+    pub(crate) fn skip(&mut self, inc: f32, frames: usize) {
+        for _ in 0..frames {
+            self.tick(inc);
+        }
+    }
+
     /// Advances by `inc` cycles and returns sin at `offset` cycles ahead (for stereo spread).
     #[inline]
     pub(crate) fn tick(&mut self, inc: f32) -> f32 {

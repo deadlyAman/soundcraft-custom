@@ -5,6 +5,8 @@ use super::more_util::{render_stretched, replace_clip};
 use super::*;
 use crate::cmd;
 use serde_json::json;
+use soundcraft_audio_io::{AudioBuffer, FileFormat};
+use soundcraft_dsp::offline::{EditorOp, OpKind};
 use soundcraft_model::{Clip, ClipContent, ClipId, Session, TrackId};
 use soundcraft_time::Samples;
 
@@ -54,6 +56,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{clips?} — renders clip gain and fades into new audio and clears the clip effects",
             has_selection,
             effects_render
+        ),
+        cmd!(
+            "clip.editor_render",
+            "Clip Editor Render",
+            [],
+            None,
+            "{clips?, ops: [{kind: reverse|octave_down|octave_up|gain|delay|reverb_room|reverb_plate|reverse_reverb, mix?, a?, b?}], keep?: [[from, to]] (parts of the clip to use, samples from its start), new_track?: bool (print to a <track> FX track and leave the clip alone), through_mix?: bool (with new_track: print what comes out of the track's inserts, sends and busses, to a flat <track> Mix FX track), overwrite?: bool (when replacing, lead-ins and tails may cover neighbouring clips)} — prints the ops into new audio",
+            has_selection,
+            editor_render
         ),
         cmd!(
             "clip.conform_to_tempo",
@@ -224,6 +235,89 @@ fn effects_render(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     Ok(json!({"rendered": n}))
+}
+
+fn editor_render(e: &mut Engine, p: &Value) -> Result<Value> {
+    let cmd = "clip.editor_render";
+    let mut ops = Vec::new();
+    for o in p.get("ops").and_then(Value::as_array).into_iter().flatten() {
+        let name = o.get("kind").and_then(Value::as_str).unwrap_or("");
+        let Some(kind) = OpKind::from_wire(name) else { return Err(bad(cmd, format!("unknown op `{name}`"))) };
+        let mut op = EditorOp::fresh(kind);
+        for (key, value) in [("mix", &mut op.mix), ("a", &mut op.a), ("b", &mut op.b)] {
+            if let Some(x) = o.get(key).and_then(Value::as_f64).filter(|x| x.is_finite()) {
+                *value = x as f32;
+            }
+        }
+        ops.push(op);
+    }
+    let mut keep = Vec::new();
+    for pair in p.get("keep").and_then(Value::as_array).into_iter().flatten() {
+        let (Some(a), Some(b)) = (pair.get(0).and_then(Value::as_i64), pair.get(1).and_then(Value::as_i64)) else {
+            return Err(bad(cmd, "`keep` takes [from, to] pairs"));
+        };
+        keep.push((a, b));
+    }
+    let new_track = bool_or(p, "new_track", false);
+    if ops.is_empty() && keep.is_empty() && !new_track {
+        return Err(bad(cmd, "`ops` is empty"));
+    }
+    let overwrite = bool_or(p, "overwrite", false);
+    // Over the clip itself the track would process it a second time.
+    let through_mix = new_track && bool_or(p, "through_mix", false);
+    let mut done = 0;
+    let mut cut = false;
+    for id in clip_ids_param(e, p) {
+        let Some((t, c)) = e.session().find_clip(id).map(|(t, c)| (t, c.clone())) else { continue };
+        if !c.is_audio() {
+            continue;
+        }
+        if !new_track && crate::edit::locked(&c) {
+            return Err(bad(cmd, "the clip is locked"));
+        }
+        let room = if new_track || overwrite { (0, Samples::MAX) } else { crate::io::editor_room(e.session(), id) };
+        let r = crate::io::editor_render(e.session(), cmd, id, &ops, &keep, room, through_mix)?;
+        let frames = r.audio.first().map_or(0, Vec::len);
+        if frames == 0 {
+            continue;
+        }
+        let name = format!("{}-fx", c.name);
+        let s = e.session_mut();
+        let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: r.audio };
+        let src = crate::io::add_source(s, &name, buf, None, FileFormat::Wav);
+        let mut nc = c.clone();
+        nc.name = name;
+        nc.content = ClipContent::Audio { source: src, offset: 0 };
+        nc.start = r.start;
+        nc.length = frames as Samples;
+        // Gain, fades, stretch and clip effects are all in the new audio.
+        nc.stretch = 1.0;
+        nc.gain_db = 0.0;
+        nc.gain_env.clear();
+        nc.fade_in = Default::default();
+        nc.fade_out = Default::default();
+        nc.sync_point = (c.sync_point + c.start - r.start).clamp(0, nc.length);
+        if new_track {
+            let Some(to) = crate::io::editor_fx_track(s, t, nc.range(), through_mix) else { continue };
+            nc.id = s.new_clip_id();
+            nc.group = None;
+            nc.loop_id = None;
+            nc.muted = false;
+            nc.edit_locked = false;
+            nc.time_locked = false;
+            crate::edit::place_clip(s, to, nc);
+        } else {
+            let pre = format!("clip_fx.{}.", id.0);
+            s.edit.values.retain(|k, _| !k.starts_with(&pre));
+            super::more_util::replace_clip(s, t, id, nc);
+        }
+        cut |= r.cut;
+        done += 1;
+    }
+    if done == 0 {
+        return Err(bad(cmd, "select an audio clip"));
+    }
+    Ok(json!({"rendered": done, "cut": cut}))
 }
 
 fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -469,5 +563,94 @@ mod tests {
         assert!((c.stretch - 1.0).abs() < 1e-9);
         let after = soundcraft_mix::render_clips(e.session(), t, range);
         assert!(max_abs_diff(&before, &after) < 1e-5);
+    }
+}
+
+#[cfg(test)]
+mod editor_tests {
+    use super::*;
+    use soundcraft_model::{ChannelFormat, TrackKind};
+
+    /// Two clips: a 1000-sample one with an impulse, and a neighbour 500 samples after it.
+    fn session() -> (crate::Engine, soundcraft_model::ClipId) {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("T"));
+        let mut data = vec![0.0; 1000];
+        data[0] = 0.5;
+        let src = crate::io::add_source(&mut s, "a", AudioBuffer { sample_rate: 48_000, channels: vec![data] }, None, FileFormat::Wav);
+        let id = s.new_clip_id();
+        crate::edit::place_clip(&mut s, t, Clip::audio(id, "a", src, 0, 100_000, 1000));
+        let next = s.new_clip_id();
+        crate::edit::place_clip(&mut s, t, Clip::audio(next, "b", src, 0, 101_500, 1000));
+        (crate::Engine::new(s), id)
+    }
+
+    fn render(e: &mut crate::Engine, id: soundcraft_model::ClipId, kind: &str, overwrite: bool) -> Clip {
+        e.execute("clip.editor_render", &json!({"clips": [id.0], "ops": [{"kind": kind}], "overwrite": overwrite})).unwrap();
+        e.session().find_clip(id).unwrap().1.clone()
+    }
+
+    #[test]
+    fn reverse_stays_in_place() {
+        let (mut e, id) = session();
+        let c = render(&mut e, id, "reverse", false);
+        assert_eq!((c.start, c.length), (100_000, 1000));
+        let audio = &e.session().pool.get(c.source().unwrap()).unwrap().buffer.channels[0];
+        assert!((audio[999] - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn tails_stop_at_the_next_clip_unless_overwriting() {
+        let (mut e, id) = session();
+        let c = render(&mut e, id, "delay", false);
+        assert_eq!((c.start, c.length), (100_000, 1500));
+        assert_eq!(e.session().tracks[0].clips().len(), 2);
+        assert_eq!(e.session().tracks[0].clips()[1].length, 1000);
+        e.execute("edit.undo", &json!({})).unwrap();
+        let c = render(&mut e, id, "delay", true);
+        assert!(c.length > 2500);
+    }
+
+    #[test]
+    fn new_track_leaves_the_clip_and_uses_only_the_kept_part() {
+        let (mut e, id) = session();
+        let params = json!({"clips": [id.0], "ops": [{"kind": "reverse"}], "keep": [[0, 400]], "new_track": true});
+        e.execute("clip.editor_render", &params).unwrap();
+        let tracks = &e.session().tracks;
+        assert_eq!(tracks[0].clips()[0].length, 1000);
+        assert_eq!(tracks[1].name, "T FX");
+        let c = &tracks[1].clips()[0];
+        assert_eq!((c.start, c.length), (100_000, 400));
+        let audio = &e.session().pool.get(c.source().unwrap()).unwrap().buffer.channels[0];
+        assert!((audio[399] - 0.5).abs() < 1e-3);
+        // Another part of the same clip goes on the same FX track, at its own place.
+        e.execute("clip.editor_render", &json!({"clips": [id.0], "ops": [], "keep": [[600, 1000]], "new_track": true})).unwrap();
+        assert_eq!(e.session().tracks.len(), 2);
+        assert_eq!(e.session().tracks[1].clips()[1].start, 100_600);
+    }
+
+    #[test]
+    fn through_mix_prints_the_track_fader_onto_a_flat_track() {
+        let (mut e, id) = session();
+        let t = e.session().find_clip(id).unwrap().0;
+        e.session_mut().track_mut(t).unwrap().mixer.volume_db = -20.0;
+        let params = json!({"clips": [id.0], "ops": [], "new_track": true, "through_mix": true});
+        e.execute("clip.editor_render", &params).unwrap();
+        let s = e.session();
+        let made = s.tracks.iter().find(|x| x.name.ends_with(" Mix FX")).expect("a mix print track");
+        assert_eq!(made.mixer.volume_db, 0.0);
+        let c = made.clips()[0].clone();
+        let peak = |x: Vec<Vec<f32>>| x.iter().flatten().fold(0.0f32, |m, v| m.max(v.abs()));
+        let printed = peak(soundcraft_mix::render_clips(s, made.id, c.range()));
+        let clip = peak(soundcraft_mix::render_clips(s, t, c.range()));
+        assert!(printed > 0.0 && printed < clip * 0.2, "{printed} vs {clip}");
+    }
+
+    #[test]
+    fn reverse_reverb_starts_early() {
+        let (mut e, id) = session();
+        let c = render(&mut e, id, "reverse_reverb", false);
+        assert!(c.start < 100_000);
+        assert!(c.end().abs_diff(101_000) < 1000, "{}", c.end());
     }
 }

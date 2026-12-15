@@ -541,8 +541,8 @@ pub struct Insert {
     /// when it has a sidechain input. A bus that no longer exists counts as none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidechain: Option<BusId>,
-    /// On a mono track: the plugin takes mono in and gives stereo out (a stereo plugin on a mono
-    /// track). The track is mono before the first such insert and stereo from it on.
+    /// Read from older sessions and no longer used: every plugin on a mono track runs in stereo
+    /// (`Track::widens_at`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stereo: bool,
 }

@@ -276,6 +276,7 @@ fn services(ctx: egui::Context) -> Services {
                 "session.new_from_template" => d.add_filter("SoundCraft Session", &["scraft"]),
                 "file.import_midi" => d.add_filter("MIDI", &["mid", "midi", "smf"]),
                 "track.load_preset" => d.add_filter("Track Preset", &["json"]),
+                "mix.import_fst" => d.add_filter("FL Studio Preset", &["fst"]),
                 _ => d.add_filter(
                     "Audio",
                     &["wav", "wave", "bwf", "aif", "aiff", "aifc", "flac", "mp3", "ogg", "oga", "m4a", "m4b", "aac", "mp4", "caf", "mkv", "webm"],
@@ -289,6 +290,7 @@ fn services(ctx: egui::Context) -> Services {
                 "file.bounce_mix" => rfd::FileDialog::new().add_filter("Audio", &["wav", "aif", "aiff", "flac"]),
                 "session.save_zip" => rfd::FileDialog::new().add_filter("Zip Session", &["zip"]),
                 "track.save_preset" => rfd::FileDialog::new().add_filter("Track Preset", &["json"]),
+                "mix.export_fst" => rfd::FileDialog::new().add_filter("FL Studio Preset", &["fst"]),
                 _ => rfd::FileDialog::new().add_filter("SoundCraft Session", &["scraft"]),
             };
             if let Some(dir) = path.parent().filter(|dir| dir.is_dir()) {

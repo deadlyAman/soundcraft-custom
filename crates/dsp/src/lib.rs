@@ -210,6 +210,9 @@ pub trait Plugin: Send {
     /// stopped). Plugins whose editor mirrors the processor (Waves) show a host-set value, such
     /// as an undo, only once it got there.
     fn flush_params(&mut self) {}
+    /// `frames` of silence go by without `process` (smart disable put the plugin to sleep): a
+    /// free-running modulation advances, so the plugin wakes at the phase it would have had.
+    fn skip(&mut self, _frames: usize) {}
     /// Processing latency in samples (for delay compensation).
     fn latency(&self) -> usize {
         0

@@ -1475,6 +1475,7 @@ fn run_insert_smart(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, buf: 
             for c in buf.iter_mut() {
                 c.iter_mut().take(frames).for_each(|x| *x = 0.0);
             }
+            slot.plugin.skip(frames);
             return true;
         }
         slot.asleep = false;
@@ -2624,6 +2625,29 @@ pub fn render_range(s: &Session, range: Range, block: usize) -> Vec<Vec<f32>> {
     render_in_memory(s, None, range, block)
 }
 
+/// [`render_range`] on an engine kept for the life of the thread, one per routing: some
+/// third-party plugins crash the process after an instance made beside the live one is destroyed,
+/// so these are never dropped.
+pub fn render_range_kept(s: &Session, range: Range, block: usize) -> Vec<Vec<f32>> {
+    type Kept = HashMap<(u64, usize, usize), std::mem::ManuallyDrop<MixEngine>>;
+    std::thread_local! { static KEPT: std::cell::RefCell<Kept> = Default::default(); }
+    let key = (s.sample_rate.as_f64().to_bits(), block, structure_fingerprint(s));
+    let mut render = RangeRender::new(s, None, range, block);
+    let kept = KEPT.with_borrow_mut(|k| k.remove(&key));
+    if let Some(eng) = kept {
+        render.eng = std::mem::ManuallyDrop::into_inner(eng);
+        render.eng.reset_and_reprepare();
+    }
+    let mut out = vec![Vec::new(); source_channels(s, None)];
+    while let Some((chunk, n)) = render.next_block(s) {
+        for (o, c) in out.iter_mut().zip(chunk) {
+            o.extend_from_slice(c.get(..n).unwrap_or_default());
+        }
+    }
+    KEPT.with_borrow_mut(|k| k.insert(key, std::mem::ManuallyDrop::new(render.eng)));
+    out
+}
+
 /// Offline render of one bus over `range` (planar, the bus format's channel count).
 /// The compensation delay written onto the bus is removed (track inserts, and the aux returns
 /// when an aux returns onto it), so the bus lines up with the timeline. An unknown bus is silent.
@@ -3003,6 +3027,20 @@ mod tests {
         assert_eq!(render_range(&s, Range::new(0, 12_000), 512), reference);
     }
 
+    /// [`session_with_dc`] on a stereo track: plugins on a mono track widen it, which tests of
+    /// plugin hosting don't want.
+    fn stereo_dc(level: f32, frames: usize) -> (Session, TrackId) {
+        let mut s = Session::default();
+        let t = add_stereo_dc_track(&mut s, level, frames);
+        (s, t)
+    }
+
+    fn add_stereo_dc_track(s: &mut Session, level: f32, frames: usize) -> TrackId {
+        let t = add_dc_track(s, level, frames);
+        s.track_mut(t).unwrap().format = ChannelFormat::Stereo;
+        t
+    }
+
     fn session_with_dc(level: f32, frames: usize) -> (Session, TrackId) {
         let mut s = Session::default();
         let t = add_dc_track(&mut s, level, frames);
@@ -3143,12 +3181,14 @@ mod tests {
     }
 
     #[test]
-    fn mono_track_widens_at_a_mono_in_stereo_out_insert() {
+    fn mono_track_widens_at_its_first_insert() {
         let (mut s, t) = session_with_dc(0.5, 4800);
-        let mut ins = Insert::new("does-not-exist");
-        ins.stereo = true;
-        s.track_mut(t).unwrap().mixer.inserts[1] = Some(ins);
+        assert_eq!(s.track(t).unwrap().widens_at(), None, "no plugin: mono");
+        // Every plugin runs in stereo: the first one widens, whatever the old per-insert flag says.
+        s.track_mut(t).unwrap().mixer.inserts[1] = Some(Insert::new("does-not-exist"));
+        s.track_mut(t).unwrap().mixer.inserts[3] = Some(Insert::new("does-not-exist"));
         assert_eq!(s.track(t).unwrap().widens_at(), Some(1));
+        assert_eq!(s.track(t).unwrap().insert_channels(3, 2), 2);
         assert_eq!(strip_channels(s.track(t).unwrap(), 2), 2);
         assert_eq!(s.track(t).unwrap().insert_channels(0, 2), 1);
         // Stereo from the insert on: both sides at full level, no mono pan law.
@@ -3352,7 +3392,7 @@ mod tests {
 
     #[test]
     fn a_missing_plugin_placeholder_passes_audio_unchanged() {
-        let (mut s, t) = session_with_dc(0.5, 4800);
+        let (mut s, t) = stereo_dc(0.5, 4800);
         let dry = render_range(&s, Range::new(0, 4800), 512);
         s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::missing("Some Plugin"));
         assert_eq!(render_range(&s, Range::new(0, 4800), 512), dry);
@@ -3422,7 +3462,7 @@ mod tests {
 
     #[test]
     fn plugins_get_the_session_transport() {
-        let (mut s, t) = session_with_dc(0.5, 48_000 * 4);
+        let (mut s, t) = stereo_dc(0.5, 48_000 * 4);
         s.tempo.set_tempo(0, 90.0).unwrap();
         s.tempo.set_meter(0, 3, 4).unwrap();
         s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.clock"));
@@ -3430,7 +3470,7 @@ mod tests {
         let clock = Clock { inner: soundcraft_dsp::create("gain").unwrap(), seen: Arc::clone(&seen) };
         let mut eng = MixEngine::new(48_000.0, 512);
         eng.set_external_instances(true);
-        eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.clock".into(), ch: 1, plugin: Box::new(clock) }]);
+        eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.clock".into(), ch: 2, plugin: Box::new(clock) }]);
         render_block(&mut eng, &s, 96_000);
         eng.monitor_only = true;
         render_block(&mut eng, &s, 96_000);
@@ -3480,8 +3520,8 @@ mod tests {
     #[test]
     fn sidechain_hears_the_previous_block_of_the_chosen_bus() {
         let mut s = Session::default();
-        let a = add_dc_track(&mut s, 0.5, 48_000);
-        let b = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let a = add_stereo_dc_track(&mut s, 0.5, 48_000);
+        let b = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
         let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 48_000]] };
         s.pool.insert(SourceId(901), Arc::new(SourceAudio::new(buf)));
         let id = s.new_clip_id();
@@ -3502,7 +3542,7 @@ mod tests {
         let mut eng = MixEngine::new(48_000.0, 512);
         eng.set_external_instances(true);
         let keyed = Keyed { inner: soundcraft_dsp::create("gain").unwrap(), heard: Arc::clone(&heard) };
-        eng.adopt(vec![PreparedInstance { track: a, slot: 0, id: "clap:test.keyed".into(), ch: 1, plugin: Box::new(keyed) }]);
+        eng.adopt(vec![PreparedInstance { track: a, slot: 0, id: "clap:test.keyed".into(), ch: 2, plugin: Box::new(keyed) }]);
         render_block(&mut eng, &s, 0);
         render_block(&mut eng, &s, 512);
         render_block(&mut eng, &s, 1024);
@@ -3639,12 +3679,12 @@ mod tests {
 
     #[test]
     fn external_instances_are_adopted_and_retired() {
-        let (mut s, t) = session_with_dc(0.5, 48_000);
+        let (mut s, t) = stereo_dc(0.5, 48_000);
         let mut ins = Insert::new("clap:test.fake");
         ins.params.insert("gain".into(), -6.0);
         s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
         let specs = instance_specs(&s);
-        assert_eq!(specs, vec![InstanceSpec { track: t, slot: 0, id: "clap:test.fake".into(), ch: 1, state: None }]);
+        assert_eq!(specs, vec![InstanceSpec { track: t, slot: 0, id: "clap:test.fake".into(), ch: 2, state: None }]);
         let mut eng = MixEngine::new(48_000.0, 512);
         eng.set_external_instances(true);
         // Nothing to adopt yet: the slot passes audio through (and sync never tried to load a
@@ -3653,14 +3693,14 @@ mod tests {
         assert!(dry > 0.3, "{dry}");
         let sets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut gain = soundcraft_dsp::create("gain").unwrap();
-        gain.prepare(48_000.0, 512, 1);
+        gain.prepare(48_000.0, 512, 2);
         let fake = Stateful { inner: gain, blob: Vec::new(), sets: Arc::clone(&sets) };
         // An instance for the wrong channel count is retired, not used.
         let wrong = Stateful { inner: soundcraft_dsp::create("gain").unwrap(), blob: Vec::new(), sets: Arc::clone(&sets) };
-        eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.fake".into(), ch: 2, plugin: Box::new(wrong) }]);
+        eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.fake".into(), ch: 1, plugin: Box::new(wrong) }]);
         assert!(render_block(&mut eng, &s, 512) > 0.3);
         assert_eq!(eng.take_retired().len(), 1);
-        eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.fake".into(), ch: 1, plugin: Box::new(fake) }]);
+        eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.fake".into(), ch: 2, plugin: Box::new(fake) }]);
         let mut wet = 0.0;
         for b in 2..20 {
             wet = render_block(&mut eng, &s, b * 512);
@@ -3673,7 +3713,7 @@ mod tests {
         render_block(&mut eng, &s, 20 * 512);
         assert_eq!(eng.take_retired().len(), 1);
         // Instances nobody claims are retired too; drain_plugins empties the engine.
-        eng.adopt(vec![PreparedInstance { track: t, slot: 3, id: "clap:x".into(), ch: 1, plugin: soundcraft_dsp::create("gain").unwrap() }]);
+        eng.adopt(vec![PreparedInstance { track: t, slot: 3, id: "clap:x".into(), ch: 2, plugin: soundcraft_dsp::create("gain").unwrap() }]);
         render_block(&mut eng, &s, 21 * 512);
         assert_eq!(eng.take_retired().len(), 1);
         assert!(eng.drain_plugins().is_empty());
@@ -3711,13 +3751,13 @@ mod tests {
 
     #[test]
     fn an_insert_that_puts_out_nan_is_taken_out_until_the_next_reset() {
-        let (mut s, a) = session_with_dc(0.5, 48_000);
-        let b = add_dc_track(&mut s, 0.5, 48_000);
+        let (mut s, a) = stereo_dc(0.5, 48_000);
+        let b = add_stereo_dc_track(&mut s, 0.5, 48_000);
         s.track_mut(a).unwrap().mixer.inserts[2] = Some(Insert::new("clap:test.nan"));
         let mut eng = MixEngine::new(48_000.0, 512);
         eng.set_external_instances(true);
         let both = render_block(&mut eng, &s, 0);
-        eng.adopt(nan(a, 2, 1));
+        eng.adopt(nan(a, 2, 2));
         let only_b = render_block(&mut eng, &s, 512);
         assert!(only_b > 0.3 && (only_b - both / 2.0).abs() < 1e-6, "{only_b} vs {both}");
         assert_eq!(eng.meters[&a].plugin_failures, PluginFailures { count: 1, last: 2 });
@@ -3820,20 +3860,20 @@ mod tests {
         // thread in one go: the slot still holds the old instance (same id, same channels), but
         // the host made a new one and drives its editor. The new one must win, or the editor
         // talks to an instance that was retired ("the plugin is gone").
-        let (mut s, t) = session_with_dc(0.5, 48_000);
+        let (mut s, t) = stereo_dc(0.5, 48_000);
         s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.fake"));
         let mut eng = MixEngine::new(48_000.0, 512);
         eng.set_external_instances(true);
         let sets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let make = |blob: &[u8]| {
             let mut gain = soundcraft_dsp::create("gain").unwrap();
-            gain.prepare(48_000.0, 512, 1);
+            gain.prepare(48_000.0, 512, 2);
             Box::new(Stateful { inner: gain, blob: blob.to_vec(), sets: Arc::clone(&sets) })
         };
-        eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.fake".into(), ch: 1, plugin: make(b"old") }]);
+        eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.fake".into(), ch: 2, plugin: make(b"old") }]);
         render_block(&mut eng, &s, 0);
         assert!(eng.take_retired().is_empty());
-        eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.fake".into(), ch: 1, plugin: make(b"new") }]);
+        eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.fake".into(), ch: 2, plugin: make(b"new") }]);
         render_block(&mut eng, &s, 512);
         let mut retired = eng.take_retired();
         assert_eq!(retired.len(), 1, "the old instance is retired");
@@ -3842,7 +3882,7 @@ mod tests {
 
     #[test]
     fn stored_state_comes_first_then_session_params() {
-        let (mut s, t) = session_with_dc(0.5, 48_000);
+        let (mut s, t) = stereo_dc(0.5, 48_000);
         let mut ins = Insert::new("vst3:00000000000000000000000000000001");
         ins.params.insert("gain".into(), -6.0);
         ins.set_state_bytes(b"stored");
@@ -3857,7 +3897,7 @@ mod tests {
         eng.set_external_instances(true);
         let sets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let fake = Stateful { inner: soundcraft_dsp::create("gain").unwrap(), blob: Vec::new(), sets: Arc::clone(&sets) };
-        eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "vst3:00000000000000000000000000000001".into(), ch: 1, plugin: Box::new(fake) }]);
+        eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "vst3:00000000000000000000000000000001".into(), ch: 2, plugin: Box::new(fake) }]);
         render_block(&mut eng, &s, 0);
         assert_eq!(sets.load(std::sync::atomic::Ordering::Relaxed), 1, "session params apply once");
         render_block(&mut eng, &s, 512);
@@ -4170,15 +4210,15 @@ mod tests {
                 u32::MAX as usize
             }
         }
-        let (mut s, t) = session_with_dc(0.5, 48_000);
-        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, None);
+        let (mut s, t) = stereo_dc(0.5, 48_000);
+        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
         let mut eng = MixEngine::new(48_000.0, 512);
         eng.set_external_instances(true);
         for track in [t, aux] {
             s.track_mut(track).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.latent"));
             let mut gain = soundcraft_dsp::create("gain").unwrap();
-            gain.prepare(48_000.0, 512, 1);
-            eng.adopt(vec![PreparedInstance { track, slot: 0, id: "clap:test.latent".into(), ch: 1, plugin: Box::new(Latent(gain)) }]);
+            gain.prepare(48_000.0, 512, 2);
+            eng.adopt(vec![PreparedInstance { track, slot: 0, id: "clap:test.latent".into(), ch: 2, plugin: Box::new(Latent(gain)) }]);
         }
         render_block(&mut eng, &s, 0);
         assert_eq!((eng.track_latency, eng.latency), (MAX_LATENCY, 2 * MAX_LATENCY));
@@ -4544,7 +4584,7 @@ mod tests {
 
     #[test]
     fn delta_plays_only_what_the_insert_changes() {
-        let (mut s, t) = session_with_dc(0.5, 48_000);
+        let (mut s, t) = stereo_dc(0.5, 48_000);
         let dry = render_blocks(&s, 4);
         with_gain(&mut s, t, false, false);
         let wet = render_blocks(&s, 4);

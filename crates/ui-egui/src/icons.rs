@@ -14,6 +14,11 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
         "play" => {
             painter.add(Shape::convex_polygon(vec![p(r, 0.28, 0.18), p(r, 0.82, 0.5), p(r, 0.28, 0.82)], c, Stroke::NONE));
         }
+        "to_playlist" => {
+            painter.line_segment([p(r, 0.5, 0.14), p(r, 0.5, 0.48)], s);
+            painter.add(Shape::convex_polygon(vec![p(r, 0.3, 0.42), p(r, 0.7, 0.42), p(r, 0.5, 0.64)], c, Stroke::NONE));
+            painter.rect_filled(Rect::from_min_max(p(r, 0.14, 0.72), p(r, 0.86, 0.86)), 1.0, c);
+        }
         "stop" => {
             painter.rect_filled(Rect::from_min_max(p(r, 0.26, 0.26), p(r, 0.74, 0.74)), 1.0, c);
         }

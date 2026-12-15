@@ -1985,6 +1985,42 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         let _ = app.dialogs.open_for_command(&app.engine, "track.load_preset");
         ui.close();
     }
+    if ui
+        .button("Save as FL Studio Mixer Preset...")
+        .on_hover_text("The VST3/VST2 inserts and their settings, as an FL Studio mixer track state (.fst)")
+        .clicked()
+    {
+        ui.close();
+        let name = app.engine.session().track(id).map(|t| soundcraft_engine::io::sanitize_name(&t.name)).unwrap_or_default();
+        let dir = crate::SoundApp::fl_preset_dir("Mixer presets").unwrap_or_default();
+        let default = dir.join(format!("{name}.fst"));
+        if let Some(path) = app.services.pick_save.as_ref().and_then(|pick| pick("mix.export_fst", &default.to_string_lossy())) {
+            app.ui.status = match app.run("mix.export_fst", json!({"path": path, "track": tid})) {
+                Ok(v) => {
+                    let skipped: Vec<&str> = v["skipped"].as_array().into_iter().flatten().filter_map(|s| s.as_str()).collect();
+                    let left = if skipped.is_empty() { String::new() } else { format!(" (left out: {})", skipped.join(", ")) };
+                    format!("Saved FL Studio mixer preset with {} plugin(s){left}", v["plugins"])
+                }
+                Err(e) => e,
+            };
+        }
+    }
+    if ui.button("Load FL Studio Mixer Preset...").on_hover_text("Replaces the insert chain with an FL Studio mixer track state (.fst)").clicked() {
+        ui.close();
+        if let Some(path) = app.services.pick_open.as_ref().and_then(|pick| pick("mix.import_fst", &[])) {
+            app.ui.status = match app.load_fl_preset(id, None, &path) {
+                Ok(v) => {
+                    let missing: Vec<&str> = v["missing"].as_array().into_iter().flatten().filter_map(|s| s.as_str()).collect();
+                    if missing.is_empty() {
+                        "Loaded FL Studio preset".into()
+                    } else {
+                        format!("Loaded FL Studio preset; not installed: {}", missing.join(", "))
+                    }
+                }
+                Err(e) => e,
+            };
+        }
+    }
     ui.separator();
     ui.menu_button("Track Height", |ui| {
         for h in TrackHeight::ALL {
@@ -3333,6 +3369,10 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
         return;
     };
     let ids = json!([c.0]);
+    if app.engine.session().find_clip(c).is_some_and(|(_, x)| x.is_audio()) && ui.button("Open in Editor").clicked() {
+        app.clip_editor = crate::clip_editor::ClipEditor::open(&app.engine, c);
+        ui.close();
+    }
     for (label, cmd) in [
         ("Mute/Unmute", "edit.mute_clips"),
         ("Edit Lock/Unlock", "clip.edit_lock"),
@@ -3352,6 +3392,10 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
         app.dialogs.open_rename_clip(c, &name);
     }
     if ui.button("Delete").clicked() {
+        // Several clips selected and the target is one of them: delete the whole
+        // selection, not just the right-clicked clip.
+        let sel = app.engine.session().edit.selected_clips.clone();
+        let ids = if sel.len() > 1 && sel.contains(&c) { json!(sel) } else { ids };
         let _ = app.run("edit.select", json!({"clips": ids}));
         let _ = app.run("edit.clear", json!({}));
     }

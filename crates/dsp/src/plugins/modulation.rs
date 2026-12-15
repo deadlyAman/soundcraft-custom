@@ -113,6 +113,10 @@ impl Plugin for ModDelay {
         }
     }
 
+    fn skip(&mut self, frames: usize) {
+        self.lfo.skip(self.p.v(3) / self.sr, frames);
+    }
+
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.lines.len().min(io.len());
         let frames = frames_in(io, frames, ch);
@@ -285,6 +289,10 @@ impl Plugin for ModFx {
         }
     }
 
+    fn skip(&mut self, frames: usize) {
+        self.lfo.skip(self.p.v(0) / self.sr, frames);
+    }
+
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.lines.len().min(io.len());
         let frames = frames_in(io, frames, ch);
@@ -421,6 +429,10 @@ impl Plugin for Phaser {
         for s in [&mut self.depth, &mut self.fb, &mut self.center, &mut self.mix] {
             s.snap();
         }
+    }
+
+    fn skip(&mut self, frames: usize) {
+        self.lfo.skip(self.p.v(0) / self.sr, frames);
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {

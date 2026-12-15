@@ -17,6 +17,7 @@ mod edit_more;
 mod event;
 mod event_more;
 mod file;
+mod fl_preset;
 mod health;
 mod instrument;
 mod lanes;
@@ -138,6 +139,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(vst2::specs());
         v.extend(surround::specs());
         v.extend(plugin_state::specs());
+        v.extend(fl_preset::specs());
         v.extend(instrument::specs());
         v.extend(sampler::specs());
         v.extend(video::specs());

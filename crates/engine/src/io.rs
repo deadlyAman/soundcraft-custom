@@ -1134,6 +1134,195 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId)
     Ok(true)
 }
 
+/// A clip after the Clip Editor's ops, fitted to the track.
+pub struct EditorRender {
+    pub audio: Vec<Vec<f32>>,
+    /// Timeline position of the first sample.
+    pub start: Samples,
+    /// A lead-in or tail was shortened to spare a neighbouring clip (or the session start).
+    pub cut: bool,
+}
+
+/// How far clip `id` may grow without covering another clip on its track: `(earliest, latest)`.
+pub fn editor_room(s: &Session, id: soundcraft_model::ClipId) -> (Samples, Samples) {
+    let Some((t, c)) = s.find_clip(id) else { return (0, Samples::MAX) };
+    let others = || s.track(t).into_iter().flat_map(|x| x.clips()).filter(|o| o.id != id);
+    let earliest = others().filter(|o| o.start < c.start).map(Clip::end).max().unwrap_or(0).clamp(0, c.start.max(0));
+    let latest = others().filter(|o| o.start >= c.start).map(|o| o.start).min().map_or(Samples::MAX, |x| x.max(c.end()));
+    (earliest, latest)
+}
+
+/// Audio clip `id` as it sounds (clip gain, fades and clip effects included), run through `ops`
+/// offline. `keep` lists the parts of the clip to use, as `(from, to)` offsets from its start
+/// (empty = all of it): the rest is silenced, and the ops see only the span from the first kept
+/// sample to the last. The material stays at its timeline position. Lead-ins and tails stop at
+/// `room` (see [`editor_room`]; `(0, Samples::MAX)` = anywhere). With `through_mix` the ops work
+/// on the clip as it reaches the main output (inserts, fader, sends, busses), in stereo. The
+/// session is not changed.
+pub fn editor_render(
+    s: &Session,
+    cmd: &str,
+    id: soundcraft_model::ClipId,
+    ops: &[soundcraft_dsp::offline::EditorOp],
+    keep: &[(Samples, Samples)],
+    room: (Samples, Samples),
+    through_mix: bool,
+) -> Result<EditorRender> {
+    let Some((t, c)) = s.find_clip(id).map(|(t, c)| (t, c.clone())) else { return Err(crate::cmd::bad(cmd, "no such clip")) };
+    if !c.is_audio() {
+        return Err(crate::cmd::bad(cmd, "not an audio clip"));
+    }
+    refuse_longer(s, cmd, &c.name, "render", c.length, render_limit(s.track(t).map_or(1, |x| x.channels())))?;
+    let mut alone = c.clone();
+    alone.muted = false;
+    let mut tmp = s.clone();
+    if let Some(pl) = tmp.track_mut(t).and_then(|x| x.playlist_mut()) {
+        pl.clips = vec![alone];
+    }
+    let mut dry = soundcraft_mix::render_clips(&tmp, t, c.range());
+    let ramp = (s.sample_rate.as_f64() * 0.005) as usize;
+    let frames = dry.first().map_or(0, Vec::len);
+    let offset = if keep.is_empty() { 0 } else { keep_only(&mut dry, keep, ramp) };
+    if offset >= frames && frames > 0 {
+        return Err(crate::cmd::bad(cmd, "every part of the clip is deleted"));
+    }
+    let from = c.start.saturating_add(Samples::try_from(offset).unwrap_or(0));
+    if through_mix {
+        let silent = |x: &[Vec<f32>]| x.iter().flatten().all(|v| v.abs() < 1e-6);
+        let heard = mix_of(s, t, from, &dry);
+        if silent(&heard) && !silent(&dry) {
+            return Err(crate::cmd::bad(cmd, "the track doesn't reach the main output; turn Through mix off"));
+        }
+        dry = heard;
+    }
+    let (mut audio, lead) = soundcraft_dsp::offline::apply_editor_ops(&dry, s.sample_rate.as_f64() as f32, ops);
+    let (earliest, latest) = room;
+    let mut start = from.saturating_sub(Samples::try_from(lead).unwrap_or(Samples::MAX));
+    let mut len = audio.first().map_or(0, Vec::len);
+    let head = usize::try_from(earliest.saturating_sub(start)).unwrap_or(0).min(len);
+    if head > 0 {
+        audio.iter_mut().for_each(|x| drop(x.drain(..head.min(x.len()))));
+        start = earliest;
+        len -= head;
+    }
+    let keep = usize::try_from(latest.saturating_sub(start)).unwrap_or(0).min(len);
+    let tail = len - keep;
+    audio.iter_mut().for_each(|x| x.truncate(keep));
+    // A 5 ms ramp where material was cut, so the edge doesn't click.
+    for x in &mut audio {
+        let n = ramp.min(x.len());
+        if head > 0 {
+            x.iter_mut().take(n).enumerate().for_each(|(i, v)| *v *= i as f32 / n as f32);
+        }
+        if tail > 0 {
+            x.iter_mut().rev().take(n).enumerate().for_each(|(i, v)| *v *= i as f32 / n as f32);
+        }
+    }
+    Ok(EditorRender { audio, start, cut: head > 0 || tail > 0 })
+}
+
+/// `audio`, placed on track `t` at `at`, as it comes out of the main output with nothing else
+/// playing: through the track's inserts, fader and sends, the busses and their returns. The master
+/// fader is left out, since what is printed plays through it again.
+fn mix_of(s: &Session, t: TrackId, at: Samples, audio: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    let len = audio.first().map_or(0, Vec::len) as Samples;
+    let mut m = s.clone();
+    let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio.to_vec() };
+    let source = add_source(&mut m, "editor", buf, None, FileFormat::Wav);
+    let id = m.new_clip_id();
+    let clip = Clip::audio(id, "editor", source, 0, at, len);
+    for tr in &mut m.tracks {
+        if let Some(pl) = tr.playlist_mut() {
+            pl.clips.clear();
+        }
+        tr.mixer.solo = false;
+        tr.mixer.record_arm = false;
+        // Tracks that take their input from a bus carry the signal on; the rest only cost time.
+        let source_only = matches!(tr.kind, TrackKind::Audio | TrackKind::Midi | TrackKind::Instrument)
+            && !matches!(tr.mixer.input, soundcraft_model::Route::Bus(_));
+        if tr.id == t {
+            tr.inactive = false;
+            tr.mixer.mute = false;
+            if let Some(pl) = tr.playlist_mut() {
+                pl.clips.push(clip.clone());
+            }
+        } else if source_only || tr.kind == TrackKind::Master {
+            tr.mixer.inserts.iter_mut().for_each(|x| *x = None);
+            tr.mixer.sends.iter_mut().for_each(|x| *x = None);
+            tr.mixer.volume_db = 0.0;
+            tr.automation.clear();
+            tr.instrument = None;
+            tr.inactive = tr.kind != TrackKind::Master;
+        }
+    }
+    soundcraft_mix::render_range_kept(&m, Range::new(at, at + len), 1024)
+}
+
+/// Silences everything outside `keep`, with `ramp`-long fades at the cuts, and trims to the span
+/// of what is left. Returns how many samples were trimmed off the front.
+fn keep_only(audio: &mut [Vec<f32>], keep: &[(Samples, Samples)], ramp: usize) -> usize {
+    let frames = audio.first().map_or(0, Vec::len);
+    let at = |x: Samples| usize::try_from(x.max(0)).unwrap_or(usize::MAX).min(frames);
+    let mut parts: Vec<(usize, usize)> = keep.iter().map(|&(a, b)| (at(a), at(b))).filter(|&(a, b)| b > a).collect();
+    parts.sort_unstable();
+    // Touching parts are one: a cut with nothing deleted leaves no mark.
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (a, b) in parts {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    let (first, last) = (merged.first().map_or(frames, |p| p.0), merged.last().map_or(frames, |p| p.1));
+    for x in audio.iter_mut() {
+        let mut out = vec![0.0; x.len()];
+        for &(a, b) in &merged {
+            let n = ramp.min((b - a) / 2);
+            for (i, (d, v)) in out.iter_mut().zip(x.iter()).enumerate().skip(a).take(b - a) {
+                let up = if a > 0 && i - a < n { (i - a) as f32 / n as f32 } else { 1.0 };
+                let down = if b < frames && b - 1 - i < n { (b - 1 - i) as f32 / n as f32 } else { 1.0 };
+                *d = v * up * down;
+            }
+        }
+        *x = out.get(first..last).map(<[f32]>::to_vec).unwrap_or_default();
+    }
+    first
+}
+
+/// Where an editor render goes when it must not replace the clip: a track named "<track> FX" with
+/// that stretch free, else a new one right below, with the source track's mixer settings. A
+/// `mixed` print already has the processing in it: it goes to "<track> Mix FX", which is flat.
+pub fn editor_fx_track(s: &mut Session, source: TrackId, range: Range, mixed: bool) -> Option<TrackId> {
+    let src = s.track(source)?;
+    let (name, format, mixer) = if mixed {
+        let format = s.main_format();
+        (format!("{} Mix FX", src.name), format, soundcraft_model::Mixer::new(format))
+    } else {
+        (format!("{} FX", src.name), src.format, src.mixer.clone())
+    };
+    let free = s.tracks.iter().find(|t| {
+        t.id != source
+            && t.kind == TrackKind::Audio
+            && t.format == format
+            && t.name.starts_with(&name)
+            && !t.clips().iter().any(|c| c.range().overlaps(&range))
+    });
+    if let Some(t) = free {
+        return Some(t.id);
+    }
+    let new = s.add_track(TrackKind::Audio, format, Some(&name));
+    if let (Some(at), Some(made)) = (s.track_index(source), s.track_index(new)) {
+        let tr = s.tracks.remove(made);
+        s.tracks.insert((at + 1).min(s.tracks.len()), tr);
+    }
+    if let Some(t) = s.track_mut(new) {
+        t.mixer = mixer;
+        t.mixer.record_arm = false;
+        t.mixer.solo = false;
+    }
+    Some(new)
+}
+
 /// Commit a track's inserts into a new audio track (Track › Commit).
 pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
     let s = e.session();

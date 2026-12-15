@@ -15,6 +15,7 @@ pub mod device_rate;
 pub mod edit;
 pub mod file_access;
 pub mod flp;
+pub mod fst;
 pub mod inspect;
 pub mod io;
 pub mod mp3;

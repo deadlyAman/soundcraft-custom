@@ -739,4 +739,36 @@ fn preset_menu(
         }
     });
     ui.ctx().memory_mut(|m| m.data.insert_temp(key, name));
+    if soundcraft_mix::is_third_party(info.id) {
+        ui.separator();
+        fl_preset_items(app, ui, tid, slot, info);
+    }
+}
+
+/// Load / save an FL Studio plugin preset (`.fst`) for a hosted plugin's slot.
+fn fl_preset_items(app: &mut SoundApp, ui: &mut Ui, tid: soundcraft_model::TrackId, slot: usize, info: &soundcraft_dsp::PluginInfo) {
+    if ui.button("Load FL Studio Preset (.fst)...").clicked() {
+        ui.close();
+        if let Some(path) = app.services.pick_open.as_ref().and_then(|pick| pick("mix.import_fst", &[])) {
+            app.ui.status = match app.load_fl_preset(tid, Some(slot), &path) {
+                Ok(_) => format!("Loaded FL Studio preset {}", file_stem(&path)),
+                Err(e) => e,
+            };
+        }
+    }
+    if ui.button("Save as FL Studio Preset (.fst)...").clicked() {
+        ui.close();
+        let dir = SoundApp::fl_preset_dir("Plugin presets").or_else(|| app.preset_dir.clone()).unwrap_or_default();
+        let default = dir.join(format!("{}.fst", soundcraft_engine::io::sanitize_name(info.name)));
+        if let Some(path) = app.services.pick_save.as_ref().and_then(|pick| pick("mix.export_fst", &default.to_string_lossy())) {
+            app.ui.status = match app.run("mix.export_fst", json!({"path": path, "track": tid.0, "slot": slot})) {
+                Ok(_) => format!("Saved FL Studio preset {}", file_stem(&path)),
+                Err(e) => e,
+            };
+        }
+    }
+}
+
+fn file_stem(path: &str) -> String {
+    std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }

@@ -129,16 +129,16 @@ fn le_u16(b: &[u8]) -> Option<u16> {
     Some(u16::from_le_bytes(b.get(..2)?.try_into().ok()?))
 }
 
-fn le_u32(b: &[u8]) -> Option<u32> {
+pub(crate) fn le_u32(b: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?))
 }
 
-fn text(b: &[u8]) -> String {
+pub(crate) fn text(b: &[u8]) -> String {
     let units: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
     String::from_utf16_lossy(&units).trim_end_matches('\0').to_string()
 }
 
-fn ascii(b: &[u8]) -> String {
+pub(crate) fn ascii(b: &[u8]) -> String {
     String::from_utf8_lossy(b).trim_end_matches('\0').to_string()
 }
 
@@ -160,7 +160,7 @@ fn varint(b: &[u8], mut at: usize) -> std::result::Result<(usize, usize), String
 }
 
 /// The PPQ and the events of the `FLdt` chunk.
-fn envelope(b: &[u8]) -> std::result::Result<(u16, Vec<(u8, &[u8])>), String> {
+pub(crate) fn envelope(b: &[u8]) -> std::result::Result<(u16, Vec<(u8, &[u8])>), String> {
     if b.get(..4) != Some(&b"FLhd"[..]) || b.get(14..18) != Some(&b"FLdt"[..]) {
         return Err("not an FL Studio project".into());
     }
@@ -197,7 +197,7 @@ fn stem(path: &str) -> &str {
 /// its id as the plugin scan lists it (`clap:<id>` from chunk 58, or `vst3:<class id in hex>` from
 /// chunk 52, the 16-byte VST3 class id). Chunk 54 is the short name, 55 the path. `None` when the
 /// state has no name.
-fn wrapped(b: &[u8]) -> Option<(String, Option<String>)> {
+pub(crate) fn wrapped(b: &[u8]) -> Option<(String, Option<String>)> {
     let (mut short, mut path, mut clap, mut class) = (None, None, None, None);
     let mut at: usize = 4;
     while let Some(head) = b.get(at..at.checked_add(12)?) {

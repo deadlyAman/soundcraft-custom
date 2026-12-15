@@ -25,6 +25,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     io_setup(app, ctx);
     shortcuts_window(app, ctx);
     clip_effects(app, ctx);
+    crate::clip_editor::show(app, ctx);
 }
 
 fn audio_health(app: &mut SoundApp, ctx: &egui::Context) {
