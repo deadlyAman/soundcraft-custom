@@ -914,10 +914,12 @@ fn scaled_dim(dim: u32, factor: f32) -> u32 {
 /// `set_size`. Cocoa uses logical pixels and never gets `set_scale`.
 fn apply_scale(g: &GuiInner, vt: clap_plugin_gui, factor: f32) -> Result<(), String> {
     let set_scale = if cfg!(target_os = "macos") { None } else { vt.set_scale };
-    if factor == 1.0 {
+    // The display's scale is what a DPI-aware plugin draws at anyway: tell it, never resize it.
+    let display = soundcraft_editor_scale::display_scale();
+    if factor == 1.0 || factor == display {
         if let Some(f) = set_scale {
             // SAFETY: live plugin with a created GUI; main thread (callers check).
-            unsafe { f(g.plugin, 1.0) };
+            unsafe { f(g.plugin, f64::from(factor)) };
         }
         return Ok(());
     }
@@ -940,7 +942,7 @@ fn apply_scale(g: &GuiInner, vt: clap_plugin_gui, factor: f32) -> Result<(), Str
     if !unsafe { get_size(g.plugin, &mut w, &mut h) } || w == 0 || h == 0 {
         return Err("the plugin reported no editor size".into());
     }
-    let (mut tw, mut th) = (scaled_dim(w, factor), scaled_dim(h, factor));
+    let (mut tw, mut th) = (scaled_dim(w, factor / display), scaled_dim(h, factor / display));
     // SAFETY: as above; the plugin may adjust the size through the valid locals (a false answer
     // leaves them as requested).
     unsafe { adjust_size(g.plugin, &mut tw, &mut th) };
@@ -1053,7 +1055,7 @@ impl GuiLink {
         if let Err(e) = apply_scale(&g, vt, factor) {
             // Scaling is native only: a plugin that refuses the scale opens at its own size.
             log::info!("clap: {e}; the editor opens at its own size");
-            let _ = apply_scale(&g, vt, 1.0);
+            let _ = apply_scale(&g, vt, soundcraft_editor_scale::display_scale());
         }
         if let (Some(f), Ok(t)) = (vt.suggest_title, CString::new(title)) {
             // SAFETY: live plugin with a created floating GUI; `t` outlives the call.
@@ -1090,8 +1092,8 @@ impl GuiLink {
         if let Err(e) = apply_scale(g, vt, applied) {
             // Scaling is native only: a plugin that refuses the scale opens at its own size.
             log::info!("clap: {e}; the editor opens at its own size");
-            applied = 1.0;
-            let _ = apply_scale(g, vt, 1.0);
+            applied = soundcraft_editor_scale::display_scale();
+            let _ = apply_scale(g, vt, applied);
         }
         // The size read below is the scaled one, so the host window opens at the right size.
         let (mut w, mut h) = (640u32, 480u32);

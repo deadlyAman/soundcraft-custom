@@ -31,7 +31,7 @@ use windows::Win32::UI::Controls::{
     ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, TOOLTIPS_CLASSW, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_NEWTOOLRECTW, TTS_ALWAYSTIP,
     TTS_NOPREFIX, TTTOOLINFOW,
 };
-use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::GW_CHILD;
@@ -185,6 +185,13 @@ fn parent_frame<'a>(child: HWND) -> Option<(HWND, &'a Frame)> {
     // SAFETY: a plain query on a window of ours.
     let top = unsafe { GetParent(child) }.ok()?;
     frame_of(top).map(|f| (top, f))
+}
+
+/// The Windows display scale (1.25 at 125 %): the size a DPI-aware plugin draws at by itself.
+pub fn display_scale() -> f32 {
+    // SAFETY: a plain query without arguments.
+    let d = unsafe { GetDpiForSystem() };
+    if d == 0 { 1.0 } else { d as f32 / 96.0 }
 }
 
 fn dpi_of(hwnd: HWND) -> u32 {

@@ -92,12 +92,12 @@ mod frame;
 mod win;
 
 #[cfg(windows)]
-pub use frame::{HostWindow, app_owner, child_extent, client_size, resize};
+pub use frame::{HostWindow, app_owner, child_extent, client_size, display_scale, resize};
 #[cfg(windows)]
 pub use win::ScaledWindow;
 
 #[cfg(not(windows))]
-pub use stub::{HostWindow, ScaledWindow, app_owner, child_extent, client_size, resize};
+pub use stub::{HostWindow, ScaledWindow, app_owner, child_extent, client_size, display_scale, resize};
 
 /// Non-Windows stand-ins: editor frames and upscaling are unavailable, so `new` always fails and
 /// the other functions are no-ops.
@@ -105,6 +105,11 @@ pub use stub::{HostWindow, ScaledWindow, app_owner, child_extent, client_size, r
 mod stub {
     use soundcraft_dsp::{EditorHeaderAction, EditorHeaderState, UpscaleFilter};
     use std::ffi::c_void;
+
+    /// Cocoa sizes are logical: there is no display scale to apply.
+    pub fn display_scale() -> f32 {
+        1.0
+    }
 
     /// Null: no owner window.
     pub fn app_owner() -> *mut c_void {

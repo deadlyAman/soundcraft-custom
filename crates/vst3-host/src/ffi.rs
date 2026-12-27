@@ -2108,7 +2108,7 @@ struct EditorInner {
     scale: EditorScale,
     /// The content scale last handed to the view (1.0 when none).
     applied: f32,
-    /// The view's size at scale 1 (captured before any scaling), for the host-resized path.
+    /// The view's size at scale 1, from which frame drags and host resizes measure.
     base: (f64, f64),
     /// Whether the host window is user-resizable (the view reports `canResize`).
     resizable: bool,
@@ -2195,38 +2195,45 @@ impl EditorLink {
         // Native scaling unless the user opted into an upscaler: a plugin that can't scale itself
         // then opens at its own size.
         let upscale_mode = matches!(g.scale.mode, soundcraft_dsp::EditorScaleMode::Upscale(_));
-        // A resizable view owns its size (many, Pro-Q among them, remember the last one for every
-        // instance): applying the remembered factor to that size shrinks it again on each open.
-        let owns_size = !upscale_mode && EditorLink::can_resize(&view);
-        let factor = if (native && !owns_size) || upscale_mode { g.scale.clamped_factor() } else { 1.0 };
+        // A view with the content-scale interface takes the chosen scale, resizable or not. A
+        // scaled window's view draws at its own size, so it never gets one.
+        let content = if upscale_mode { None } else { view.cast::<sb::IPlugViewContentScaleSupport>() };
+        let factor = if content.is_some() || upscale_mode { g.scale.clamped_factor() } else { 1.0 };
         let choice = plan(g.scale.mode, factor, native).map_err(str::to_string)?;
         let upscale = match choice {
             Choice::Upscale(filter) => Some(filter),
             Choice::Plain | Choice::Native => None,
         };
+        let display = soundcraft_editor_scale::display_scale();
+        // The content scale goes in before the view is attached (as the SDK asks). The display's
+        // scale first: the view may still carry an earlier one, and the chosen scale is measured
+        // from the size it has at the display's.
+        let mut applied = 1.0_f32;
+        if let Some(cs) = &content
+            // SAFETY: valid content-scale interface of the view, not yet attached.
+            && ok(unsafe { cs.setContentScaleFactor(display) })
+        {
+            applied = display;
+        }
         let mut r = sb::ViewRect { left: 0, top: 0, right: 400, bottom: 300 };
         // SAFETY: valid view; `r` is writable. On failure the default size stays.
         unsafe { view.getSize(&mut r) };
         let base = rect_size(&r);
-        // The content scale goes in before the view is attached (as the SDK asks). A scaled
-        // window's view draws at its own size, so it never gets one.
-        let mut applied = 1.0_f32;
-        if upscale.is_none()
-            && factor != 1.0
-            && let Some(cs) = view.cast::<sb::IPlugViewContentScaleSupport>()
-        {
-            // SAFETY: valid content-scale interface of the view, not yet attached.
-            if ok(unsafe { cs.setContentScaleFactor(factor) }) {
-                applied = factor;
-            }
-        }
+        // The size at scale 1: a DPI-aware view draws at the display's scale.
+        let design = if upscale.is_some() { base } else { (base.0 / f64::from(display), base.1 / f64::from(display)) };
         let resizable = upscale.is_none() && EditorLink::can_resize(&view);
         let mut size = base;
-        if upscale.is_none() {
-            if applied != 1.0 {
+        let mut host_sized = false;
+        if factor != applied
+            && let Some(cs) = &content
+        {
+            // SAFETY: as above.
+            if ok(unsafe { cs.setContentScaleFactor(factor) }) {
+                applied = factor;
                 size = EditorLink::view_size(&view).unwrap_or(base);
-            } else if factor != 1.0 {
-                size = (base.0 * f64::from(factor), base.1 * f64::from(factor));
+            } else if !resizable {
+                size = (design.0 * f64::from(factor), design.1 * f64::from(factor));
+                host_sized = true;
             }
         }
         let mut win = match upscale {
@@ -2234,7 +2241,7 @@ impl EditorLink {
             None => {
                 let w = window::open_window(title, size.0, size.1, resizable)?;
                 // Frame drags keep the plugin's own aspect ratio.
-                w.set_native(base.0, base.1);
+                w.set_native(design.0, design.1);
                 EditorWindow::Plain(w)
             }
         };
@@ -2258,7 +2265,7 @@ impl EditorLink {
             win.close();
             return Err("the editor could not attach to its window".into());
         }
-        if upscale.is_some() || (applied == 1.0 && factor != 1.0) {
+        if upscale.is_some() || host_sized {
             // Host-sized (or upscaled) view: the plugin's size limits apply to the size it gets.
             let fitted = EditorLink::fit_view(&view, size);
             win.set_native_size(fitted);
@@ -2291,8 +2298,22 @@ impl EditorLink {
         g.title = title.to_string();
         g.shown = size;
         g.applied = applied;
-        g.base = base;
+        g.base = design;
         g.resizable = resizable;
+        // Some views (kiloHearts, soothe) drop a scale given before they are attached. One that
+        // did not take the chosen size gets it again, live, as from the scale menu.
+        let target = (design.0 * f64::from(factor), design.1 * f64::from(factor));
+        if factor != display
+            && let Some(cs) = &content
+            && g.view.as_ref().and_then(EditorLink::view_size).is_some_and(|cur| (cur.0 - target.0).abs() > 2.0)
+        {
+            // The display's scale first: a view that stored the chosen one would ignore it again.
+            // SAFETY: valid content-scale interface of the attached view, main thread.
+            if ok(unsafe { cs.setContentScaleFactor(display) }) {
+                g.applied = display;
+            }
+            EditorLink::apply_live(&mut g);
+        }
         Ok(())
     }
 
@@ -2404,13 +2425,15 @@ impl EditorLink {
             return;
         }
         let factor = g.scale.clamped_factor();
-        let size = if let Some(cs) = view.cast::<sb::IPlugViewContentScaleSupport>() {
-            if g.applied != factor {
-                // SAFETY: valid content-scale interface of the open view, main thread.
-                if ok(unsafe { cs.setContentScaleFactor(factor) }) {
-                    g.applied = factor;
-                }
-            }
+        let content = view.cast::<sb::IPlugViewContentScaleSupport>();
+        if let Some(cs) = &content
+            && g.applied != factor
+            // SAFETY: valid content-scale interface of the open view, main thread.
+            && ok(unsafe { cs.setContentScaleFactor(factor) })
+        {
+            g.applied = factor;
+        }
+        let size = if content.is_some() && !g.resizable {
             // The plugin's own size at the new scale; keep the window's size when it reports none.
             let size = EditorLink::view_size(view).unwrap_or_else(|| frame.size());
             let mut r = sb::ViewRect { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 };
@@ -2418,8 +2441,8 @@ impl EditorLink {
             unsafe { view.onSize(&mut r) };
             size
         } else {
-            let want = (g.base.0 * f64::from(factor), g.base.1 * f64::from(factor));
-            EditorLink::fit_view(view, want)
+            // A resizable view is told the size, so a dragged window stays as dragged.
+            EditorLink::fit_view(view, ((g.base.0 * f64::from(factor)).round(), (g.base.1 * f64::from(factor)).round()))
         };
         window::resize(win.raw(), size.0, size.1);
         frame.set_size(size);

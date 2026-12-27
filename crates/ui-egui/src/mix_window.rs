@@ -947,7 +947,7 @@ pub fn mode_selected(current: soundcraft_dsp::EditorScaleMode, mode: soundcraft_
 /// The Editor Scale submenu of a hosted plugin's slot: sizes (greyed out when neither the plugin
 /// nor its mode can scale), then the scaling mode.
 fn editor_scale_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, plugin: &str) {
-    let current = app.ui.editor_scales.get(plugin).copied().unwrap_or_default();
+    let current = app.ui.editor_scales.get(plugin).copied().unwrap_or_else(|| app.default_editor_scale());
     let native = app.player.as_ref().is_some_and(|p| p.editor_native_scaling(id, slot));
     let scalable = native || matches!(current.mode, soundcraft_dsp::EditorScaleMode::Upscale(_));
     ui.menu_button("Editor Scale", |ui| {

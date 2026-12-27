@@ -144,9 +144,12 @@ pub struct UiState {
     /// Display-only waveform height factor (Ctrl+Shift+wheel in Edit); never touches the session.
     pub wave_view_zoom: f32,
     /// Plugin editor scale per plugin id (Editor Scale in an insert's or instrument's menu). A plugin
-    /// without an entry opens at 100 % Auto.
+    /// without an entry opens at SoundCraft's own scale (display x UI Scale), Auto.
     #[serde(default)]
     pub editor_scales: HashMap<String, soundcraft_dsp::EditorScale>,
+    /// 1 once the sizes saved by builds that measured them wrongly are dropped.
+    #[serde(default)]
+    pub editor_scales_rev: u32,
     /// Plugin editor windows send SoundCraft's shortcut keys (Space = play/stop, ...) to the app
     /// (the header's Keys toggle). Off by default: plugins with text fields need the keyboard.
     #[serde(default)]
@@ -218,6 +221,7 @@ impl Default for UiState {
             ui_scale: 1.0,
             wave_view_zoom: 1.0,
             editor_scales: HashMap::new(),
+            editor_scales_rev: 0,
             preferences: preferences::Prefs::default(),
             editor_keys: false,
         }
@@ -413,6 +417,8 @@ pub struct SoundApp {
     pub palette: palette::PaletteState,
     /// Bring the separate Mix window to the front on the next frame.
     pub(crate) focus_mix: bool,
+    /// The default size of plugin editors: SoundCraft's own scale (display x UI Scale).
+    plugin_scale: f32,
     pub synthetic: Vec<egui::Event>,
     /// Shortcut keys pressed in plugin editor windows (header Keys on), fed into the next frame's
     /// input as if pressed in the main window.
@@ -559,6 +565,7 @@ impl SoundApp {
             extra: extra_windows::ExtraState::default(),
             palette: palette::PaletteState::default(),
             focus_mix: false,
+            plugin_scale: 1.0,
             synthetic: Vec::new(),
             editor_key_events: Vec::new(),
             sample_drop_targets: Vec::new(),
@@ -987,6 +994,54 @@ impl SoundApp {
         }
     }
 
+    /// The scale of an editor without a remembered one: the Preferences size, else that of
+    /// SoundCraft's own interface.
+    pub(crate) fn default_editor_scale(&self) -> soundcraft_dsp::EditorScale {
+        let factor = match self.ui.preferences.plugin_window_size {
+            0 => self.plugin_scale,
+            percent => percent as f32 / 100.0,
+        };
+        soundcraft_dsp::EditorScale { factor, ..Default::default() }
+    }
+
+    /// Rescales the open editors that have no remembered size, after the default changed.
+    pub(crate) fn apply_default_editor_scale(&mut self) {
+        let Some(p) = &self.player else { return };
+        let scale = self.default_editor_scale();
+        let mut failed = None;
+        for t in &self.engine.session().tracks {
+            for slot in (0..t.mixer.inserts.len()).chain(std::iter::once(soundcraft_mix::INSTRUMENT_SLOT)) {
+                let own = self.slot_plugin_id(t.id, slot).is_some_and(|id| self.ui.editor_scales.contains_key(&id));
+                if !own
+                    && p.editor_open(t.id, slot)
+                    && let Err(e) = p.set_editor_scale(t.id, slot, scale)
+                {
+                    failed = Some(e);
+                }
+            }
+        }
+        if let Some(e) = failed {
+            self.ui.status = e;
+        }
+    }
+
+    /// Forgets the sizes picked or dragged per plugin (upscale modes are kept).
+    pub(crate) fn reset_editor_scales(&mut self) {
+        self.ui.editor_scales.retain(|_, s| matches!(s.mode, soundcraft_dsp::EditorScaleMode::Upscale(_)));
+        self.apply_default_editor_scale();
+    }
+
+    /// Once: forgets remembered sizes below the default. Earlier builds measured a dragged editor
+    /// from its already scaled size, so a slightly larger drag was saved as a smaller scale.
+    fn drop_small_editor_scales(&mut self) {
+        if self.ui.editor_scales_rev > 0 {
+            return;
+        }
+        let min = self.plugin_scale;
+        self.ui.editor_scales.retain(|_, s| matches!(s.mode, soundcraft_dsp::EditorScaleMode::Upscale(_)) || s.factor >= min);
+        self.ui.editor_scales_rev = 1;
+    }
+
     /// Applies the editor scale remembered for the slot's plugin, then opens its editor. A scale
     /// that can't be applied is shown in the status line, and the editor opens at its own size.
     pub fn open_slot_editor(&mut self, track: TrackId, slot: usize) -> Result<(), String> {
@@ -994,7 +1049,7 @@ impl SoundApp {
         let Some(p) = self.player.as_ref() else { return Err("no audio engine".into()) };
         // The default is sent too: another instance of the plugin may have been scaled since this
         // one last opened. Only a remembered scale's refusal is worth a status line.
-        let scale = remembered.unwrap_or_default();
+        let scale = remembered.unwrap_or_else(|| self.default_editor_scale());
         if let Err(e) = p.set_editor_scale(track, slot, scale)
             && remembered.is_some()
         {
@@ -1012,7 +1067,7 @@ impl SoundApp {
         {
             p.set_editor_scale(track, slot, scale)?;
         }
-        if scale == soundcraft_dsp::EditorScale::default() {
+        if scale == self.default_editor_scale() {
             self.ui.editor_scales.remove(&plugin);
         } else {
             self.ui.editor_scales.insert(plugin, scale);
@@ -1146,7 +1201,7 @@ impl SoundApp {
                 let instrument = slot == soundcraft_mix::INSTRUMENT_SLOT;
                 let ins = if instrument { t.instrument.as_ref() } else { t.mixer.inserts.get(slot).and_then(Option::as_ref) };
                 let Some(ins) = ins else { continue };
-                let scale = self.ui.editor_scales.get(&ins.plugin).copied().unwrap_or_default();
+                let scale = self.ui.editor_scales.get(&ins.plugin).copied().unwrap_or_else(|| self.default_editor_scale());
                 p.set_editor_header(
                     t.id,
                     slot,
@@ -1848,6 +1903,14 @@ impl SoundApp {
     fn logic_inner(&mut self, ctx: &egui::Context) {
         if ctx.current_pass_index() > 0 {
             return;
+        }
+        if cfg!(windows)
+            && let Some(display) = ctx.input(|i| i.viewport().native_pixels_per_point)
+        {
+            // Plugin editors are as large as SoundCraft's own interface: the display's scale
+            // times UI Scale (from the preference: the zoom itself takes a frame to apply).
+            self.plugin_scale = (display * self.extra.ui_scale.clamp(0.75, 1.5) * 100.0).round() / 100.0;
+            self.drop_small_editor_scales();
         }
         // Fonts set now take effect next frame, so draw only from the frame after.
         if !self.fonts_ready {

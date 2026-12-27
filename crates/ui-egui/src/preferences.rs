@@ -28,6 +28,8 @@ pub struct Prefs {
     pub hover_hints: bool,
     /// Liquid Glass behind menus and floating windows; off, they are opaque and the glass costs nothing.
     pub liquid_glass: bool,
+    /// The size plugin windows open at until resized, in percent; 0 is SoundCraft's own scale.
+    pub plugin_window_size: u32,
     /// The SoundCraft data folder (see [`crate::data_dirs`]); empty means `Documents/Soundcraft`.
     pub data_root: String,
     #[serde(skip)]
@@ -49,6 +51,7 @@ impl Default for Prefs {
             edit_views: None,
             hover_hints: true,
             liquid_glass: true,
+            plugin_window_size: 0,
             data_root: String::new(),
             root_edit: String::new(),
             root_status: String::new(),
@@ -500,6 +503,8 @@ fn plugins_page(app: &mut SoundApp, ui: &mut egui::Ui) {
         s.set_quick_scan_at_launch(quick);
     }
     ui.add_space(10.0);
+    plugin_window_size(app, ui);
+    ui.add_space(10.0);
     ui.label("Plugin window title bar");
     let mut frame = app.extra.editor_frame.clone();
     crate::widgets::checkbox(ui, &mut frame.track_color, "Use the track's colour");
@@ -517,6 +522,28 @@ fn plugins_page(app: &mut SoundApp, ui: &mut egui::Ui) {
     note(ui, "Lower is fainter. Saved in Documents/Soundcraft/Settings/plugin-window.json.");
     ui.add_space(6.0);
     open_button(app, ui, "Open Plugin Scanner…", "window.plugin_scanner");
+}
+
+/// The size plugin windows open at, and forgetting the sizes set per plugin.
+fn plugin_window_size(app: &mut SoundApp, ui: &mut egui::Ui) {
+    let own = format!("Same as SoundCraft ({:.0} %)", app.plugin_scale * 100.0);
+    let label = |pct: u32| if pct == 0 { own.clone() } else { format!("{pct} %") };
+    let before = app.ui.preferences.plugin_window_size;
+    ui.horizontal(|ui| {
+        ui.label("Plugin window size");
+        egui::ComboBox::from_id_salt("prefs_plugin_window_size").selected_text(label(before)).show_ui(ui, |ui| {
+            for pct in std::iter::once(0).chain(crate::mix_window::EDITOR_SCALE_PERCENTS) {
+                ui.selectable_value(&mut app.ui.preferences.plugin_window_size, pct, label(pct));
+            }
+        });
+    });
+    if app.ui.preferences.plugin_window_size != before {
+        app.apply_default_editor_scale();
+    }
+    if ui.button("Reset saved sizes").on_hover_text("Forget the sizes picked or dragged for single plugins").clicked() {
+        app.reset_editor_scales();
+    }
+    note(ui, "Applies to plugins you have not resized yourself. A few plugins ignore it and keep their own size.");
 }
 
 #[cfg(test)]
@@ -540,6 +567,7 @@ mod tests {
     fn older_prefs_load_with_defaults() {
         let p: Prefs = serde_json::from_value(json!({"project_subfolder": false})).unwrap();
         assert!(!p.project_subfolder);
+        assert_eq!(p.plugin_window_size, 0, "plugins follow SoundCraft's scale");
         assert_eq!(p.bounce_folder(), DEFAULT_BOUNCE_FOLDER);
         assert_eq!(p.projects_dir(), platform_projects_dir());
         let blank = Prefs { default_projects_dir: " ".into(), ..Prefs::default() };

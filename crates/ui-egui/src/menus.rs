@@ -461,8 +461,28 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
     }
 }
 
+/// Setup items whose command has no window or dialog, so clicking one did nothing. They are not
+/// drawn; the commands stay for the control channel.
+const NO_WINDOW: &[&str] = &[
+    "Setup > Disk Allocation...",
+    "Setup > Peripherals...",
+    "Setup > Video Sync Offset...",
+    "Setup > Current Feet+Frames Position...",
+    "Setup > Current Timecode Position...",
+    "Setup > External Timecode Offset...",
+    "Setup > Transcription Settings...",
+    "Setup > MIDI > MIDI Studio...",
+    "Setup > MIDI > MIDI Beat Clock...",
+    "Setup > MIDI > MIDI Input Filter...",
+    "Setup > MIDI > MIDI Input Devices...",
+    "Setup > Click/Countoff...",
+];
+
 /// Resolve the command behind a menu leaf, including UI dialog overrides.
 pub fn command_for_path(path: &str, extra: &[(&str, &str)]) -> Option<String> {
+    if NO_WINDOW.contains(&path) {
+        return None;
+    }
     catalog::implemented_by(path, extra).or_else(|| MENU_WINDOWS.iter().find(|(p, _)| *p == path).map(|(_, w)| w.to_string()))
 }
 
