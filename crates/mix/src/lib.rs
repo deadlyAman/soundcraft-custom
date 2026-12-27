@@ -1048,26 +1048,46 @@ impl MixEngine {
                 self.strips.insert(t.id, st);
             }
         }
-        self.work = work;
-        let is_aux = |t: &Track| matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
-        // Phase 2: auxes in dependency order (they read busses).
+        // Phase 2: auxes in dependency order (they read busses). A run of them in which none
+        // reads a bus an earlier one writes renders side by side; they are then routed one by one,
+        // in order, so busses and the main mix sum exactly as if rendered one after another.
         let phase = std::time::Instant::now();
-        for t in order.iter().filter_map(|&i| s.tracks.get(i)).filter(|t| live(t)).filter(|t| is_aux(t)) {
-            let Some(mut st) = self.strips.remove(&t.id) else { continue };
-            if st.scratch.len() < self.max_block {
-                st.scratch.resize(self.max_block, 0.0);
+        let is_aux = |t: &Track| matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
+        let mut auxes = order.iter().filter_map(|&i| s.tracks.get(i).map(|t| (i, t))).filter(|(_, t)| live(t) && is_aux(t)).peekable();
+        while auxes.peek().is_some() {
+            while let Some(&(i, t)) = auxes.peek() {
+                if work.iter().any(|(j, _)| s.tracks.get(*j).is_some_and(|w| feeds(w, t))) {
+                    break;
+                }
+                auxes.next();
+                if let Some(mut st) = self.strips.remove(&t.id) {
+                    if st.scratch.len() < self.max_block {
+                        st.scratch.resize(self.max_block, 0.0);
+                    }
+                    work.push((i, st));
+                }
             }
             let live_in = LiveInput { input: &self.input, monitor_only: self.monitor_only, recording: self.recording, epoch };
-            let started = std::time::Instant::now();
-            process_strip(s, t, &mut st, &self.busses, &self.sc_snap, &live_in, pos, frames, any_solo);
-            st.note_time(started);
-            let ch = st.buf.len();
-            st.align.set(if pdc { lmax_a.saturating_sub(st.latency) } else { 0 }, ch);
-            st.align.process(&mut st.buf, frames);
-            st.out_extra.set(0, ch);
-            self.route_strip(s, t, &mut st, pos, frames);
-            self.strips.insert(t.id, st);
+            let (busses, snaps) = (&self.busses, &self.sc_snap);
+            // Two are worth sharing out: a return usually carries heavier plugins than a track.
+            run_strips_from(2, &mut work, |(i, st)| {
+                if let Some(t) = s.tracks.get(*i) {
+                    let started = std::time::Instant::now();
+                    process_strip(s, t, st, busses, snaps, &live_in, pos, frames, any_solo);
+                    st.note_time(started);
+                }
+            });
+            for (i, mut st) in work.drain(..) {
+                let Some(t) = s.tracks.get(i) else { continue };
+                let ch = st.buf.len();
+                st.align.set(if pdc { lmax_a.saturating_sub(st.latency) } else { 0 }, ch);
+                st.align.process(&mut st.buf, frames);
+                st.out_extra.set(0, ch);
+                self.route_strip(s, t, &mut st, pos, frames);
+                self.strips.insert(t.id, st);
+            }
         }
+        self.work = work;
         self.order = order;
         self.note_phase(1, phase);
         let phase = std::time::Instant::now();
@@ -1791,11 +1811,16 @@ fn pool() -> Option<&'static rayon::ThreadPool> {
 }
 
 /// Process strips, in parallel on native targets when there are enough of them.
-#[cfg(not(target_arch = "wasm32"))]
 fn run_strips<T: Send>(work: &mut [T], f: impl Fn(&mut T) + Sync + Send) {
+    run_strips_from(4, work, f);
+}
+
+/// [`run_strips`] sharing out from `min` strips on.
+#[cfg(not(target_arch = "wasm32"))]
+fn run_strips_from<T: Send>(min: usize, work: &mut [T], f: impl Fn(&mut T) + Sync + Send) {
     use rayon::prelude::*;
     match pool() {
-        Some(pool) if work.len() >= 4 && !SERIAL_STRIPS.load(std::sync::atomic::Ordering::Relaxed) => {
+        Some(pool) if work.len() >= min && !SERIAL_STRIPS.load(std::sync::atomic::Ordering::Relaxed) => {
             // The workers render on behalf of this thread: on the audio thread, they are it too.
             let audio = on_audio_thread();
             pool.install(|| work.par_iter_mut().for_each(|w| as_audio_thread(audio, || f(w))));
@@ -1818,7 +1843,7 @@ pub fn warm_up_workers() {
 pub fn warm_up_workers() {}
 
 #[cfg(target_arch = "wasm32")]
-fn run_strips<T: Send>(work: &mut [T], f: impl Fn(&mut T) + Sync + Send) {
+fn run_strips_from<T: Send>(_min: usize, work: &mut [T], f: impl Fn(&mut T) + Sync + Send) {
     work.iter_mut().for_each(f);
 }
 
@@ -1861,6 +1886,12 @@ fn processing_order(s: &Session) -> Vec<usize> {
     auxes.sort_by_key(|&i| depth(i));
     order.extend(auxes);
     order
+}
+
+/// Whether `from` writes (output or send) the bus `into` reads.
+fn feeds(from: &Track, into: &Track) -> bool {
+    let input = &into.mixer.input;
+    matches!(input, Route::Bus(_)) && (&from.mixer.output == input || from.mixer.sends.iter().flatten().any(|snd| &snd.target == input))
 }
 
 fn auxes_feeding(s: &Session, inputs: &[&Route]) -> Vec<usize> {
@@ -3169,6 +3200,52 @@ mod tests {
         assert!(asleep);
         m.reset();
         assert!(!m.strips.values().flat_map(|st| st.plugins.iter().flatten()).any(|p| p.asleep), "Play/Stop/Locate wakes it");
+    }
+
+    fn unity_send(bus: soundcraft_model::BusId) -> soundcraft_model::SendSlot {
+        let mut snd = soundcraft_model::SendSlot::new(Route::Bus(bus));
+        snd.level_db = 0.0;
+        snd
+    }
+
+    /// A DC track sent into `chains` returns of two auxes each (by output and by send in turn),
+    /// with stateful plugins on them: the sound reaches the main mix only through both.
+    fn aux_chains(chains: usize) -> Session {
+        let (mut s, t) = session_with_dc(0.25, 48_000);
+        s.track_mut(t).unwrap().mixer.output = Route::None;
+        for k in 0..chains {
+            let first = s.add_bus(&format!("A{k}"), ChannelFormat::Stereo);
+            let second = s.add_bus(&format!("B{k}"), ChannelFormat::Stereo);
+            s.track_mut(t).unwrap().mixer.sends[k] = Some(unity_send(first));
+            let a = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+            let b = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+            let tr = s.track_mut(a).unwrap();
+            tr.mixer.input = Route::Bus(first);
+            tr.mixer.inserts[0] = Some(Insert::new("compressor"));
+            if k % 2 == 0 {
+                tr.mixer.output = Route::Bus(second);
+            } else {
+                tr.mixer.output = Route::None;
+                tr.mixer.sends[0] = Some(unity_send(second));
+            }
+            let tr = s.track_mut(b).unwrap();
+            tr.mixer.input = Route::Bus(second);
+            // The first chain ends without a pre-delay, so its sound is out in the first block.
+            tr.mixer.inserts[0] = Some(Insert::new(if k == 0 { "gain" } else { "plate_reverb" }));
+        }
+        s
+    }
+
+    #[test]
+    fn auxes_rendered_side_by_side_sound_the_same_and_keep_their_order() {
+        let s = aux_chains(5);
+        let parallel = render_blocks(&s, 40);
+        set_serial_strips(true);
+        let serial = render_blocks(&s, 40);
+        set_serial_strips(false);
+        assert_eq!(parallel, serial);
+        // An aux fed by another aux hears it in the same block, not the next.
+        assert!(parallel[0][..512].iter().any(|x| x.abs() > 1e-4), "the second aux missed the first block");
     }
 
     #[test]
